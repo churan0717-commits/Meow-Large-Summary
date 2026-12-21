@@ -346,9 +346,11 @@ export function mountFloatingPanel(root, { onOpen = () => {} } = {}) {
             if (launcherPosition || dockSide) applyLauncherPosition(launcherPosition);
             return true;
         },
-        update({ busy = false, enabled = true, autoEnabled = true, tokens } = {}) {
+        update({ busy = false, enabled = true, autoEnabled = true, pauseReason = '', tokens, estimated = false } = {}) {
             const pluginState = enabled ? '插件已开启' : '插件已关闭';
+            const paused = enabled && autoEnabled && Boolean(pauseReason);
             const autoState = !autoEnabled ? (enabled ? '自动总结已关闭，可手动总结' : '自动总结已关闭，启用插件后可手动总结')
+                : paused ? `自动总结已暂停，${pauseReason}`
                 : enabled ? '自动总结已开启，达到阈值后自动整理' : '自动总结开关已开启，插件关闭时暂停';
             const updateMode = (node, text, state, description) => {
                 if (node.textContent !== text) node.textContent = text;
@@ -356,10 +358,11 @@ export function mountFloatingPanel(root, { onOpen = () => {} } = {}) {
                 node.title = description;
                 node.setAttribute('aria-label', description);
             };
-            updateMode(shell.querySelector('.als-launcher-mode'), !enabled ? '停用' : autoEnabled ? '自动' : '手动', !enabled ? 'off' : autoEnabled ? 'on' : 'manual', `${pluginState}；${autoState}`);
+            updateMode(shell.querySelector('.als-launcher-mode'), !enabled ? '停用' : paused ? '暂停' : autoEnabled ? '自动' : '手动',
+                !enabled || paused ? 'off' : autoEnabled ? 'on' : 'manual', `${pluginState}；${autoState}`);
             launcher.classList.toggle('als-launcher-busy', busy);
-            launcher.classList.toggle('als-launcher-paused', !enabled);
-            const countDescription = Number.isFinite(tokens) ? `最近一次计数 ${tokens.toLocaleString()} token` : '尚无 token 计数';
+            launcher.classList.toggle('als-launcher-paused', !enabled || paused);
+            const countDescription = Number.isFinite(tokens) ? `最近一次${estimated ? '估算' : '计数'} ${tokens.toLocaleString()} token` : '尚无 token 计数';
             launcher.setAttribute('aria-label', `打开总结悬浮窗口，${countDescription}，${busy ? '任务处理中，' : ''}${pluginState}，${autoState}`);
             launcher.title = (busy ? '总结任务处理中' : '打开总结与记忆面板') + ` · ${countDescription} · ${pluginState} · ${autoState} · 拖动靠边可精简，拖离恢复；点击打开，方向键微调，Home 键复位`;
             launcher.querySelector('.als-launcher-count').textContent = launcherTokenText(tokens);

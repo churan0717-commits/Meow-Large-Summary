@@ -236,11 +236,12 @@ export function migrateDefaultPrompt(value, mode, style = 'traditional') {
 export const DEFAULT_SETTINGS = Object.freeze({
     enabled: true,
     autoEnabled: true,
+    liteChecks: true,
     streamSummary: true,
     // Gemini 抗外审 / 抗截断（工具包装），默认关，用户自己打开
     geminiShieldInput: null,
     geminiShieldOutput: false,
-    threshold: 80000,
+    threshold: 100000,
     keepRecent: 8,
     worldBookName: '喵喵大总结世界书',
     depth: 9999,
@@ -248,9 +249,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
     // 1.6.0 起新装默认 MoM 大总结；已有用户保存过的风格不变（见 getSettings）
     promptStyle: 'chronicle',
     // 单次总结输入上限（都不超过主连接上限 × 70%）：
-    // context = 一次总结（默认）；seg60k = 分段，每段最多 60000；safe = 分段，每段最多 24000（1.5.0 的行为）；custom = inputCapTokens
-    inputCap: 'context',
-    inputCapTokens: 100000,
+    batchInputTokens: 100000,
     compressTarget: 10000,
     instructionPosition: 'tail',
     instructionDepth: 0,

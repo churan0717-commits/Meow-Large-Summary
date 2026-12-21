@@ -17,7 +17,8 @@ cache-busted URL: the installed extension owns initialization.
 `paused`, `stage`, `tokens`, `sourceVersion`, `capabilities` (1.6.0: `runManual.template`,
 `compress`, `inputCap`; absent in older versions), `externalRoute` (1.7.0, described below), and a short `message`. It contains no
 settings object, credentials, chat identity, prompt or summary text. The event
-`detail` has the same shape. `tokens: null` means no reliable count is available.
+`detail` has the same shape. `tokens: null` means no count is available. When
+`tokensEstimated` is true, `tokens` is a Lite estimate from the last input and reply.
 
 ## Actions
 

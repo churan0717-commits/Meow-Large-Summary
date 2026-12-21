@@ -138,6 +138,35 @@ test('thousands of short floors are planned in groups instead of one tokenizer c
     assert.ok(chunks.every(chunk => chunk.length <= 24000));
 });
 
+test('packed batches save model calls while legacy progress resumes with the original boundaries', async () => {
+    const sources = Array.from({ length: 30 }, (_, i) => ({ label: `第 ${i} 层`, text: '原'.repeat(5900) }));
+    const run = async (job, { interrupt = false } = {}) => {
+        const sent = [];
+        const task = generateSummaryJob({ ...options(job), sources, budget: 60000, combineNewSegments: true,
+            generate: async prompt => {
+                assert.ok(prompt.length <= 60000);
+                if (interrupt && sent.length === 1) throw new Error('stopped');
+                sent.push(prompt);
+                return '笔记 ' + sent.length;
+            } });
+        if (interrupt) await assert.rejects(task, /stopped/);
+        else await task;
+        return sent;
+    };
+    const fresh = newJob();
+    const packed = await run(fresh);
+    assert.equal(fresh.total, 3);
+    assert.equal(packed.length, 4); // Three sources plus one consolidation.
+    assert.deepEqual(packed.slice(0, -1).flatMap(p => [...p.matchAll(/【(第 \d+ 层)】/g)].map(m => m[1])),
+        sources.map(s => s.label));
+    const legacy = { ...newJob(), segmented: true };
+    const first = await run(legacy, { interrupt: true });
+    const resumed = await run(JSON.parse(JSON.stringify(legacy)));
+    assert.equal(legacy.total, 4);
+    assert.equal(first.length + resumed.length, 5);
+    assert.ok(!resumed.includes(first[0]));
+});
+
 test('idle watchdog can be refreshed and disposed, and fires only on silent requests', async () => {
     let timedOut = false;
     const timer = createIdleWatchdog(() => { timedOut = true; }, 25);

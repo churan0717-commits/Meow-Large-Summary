@@ -190,6 +190,19 @@ test('global creation and activation also work without an open chat', async () =
     assert.equal(f.activeNames.has('大总结世界书'), true);
 });
 
+test('switching to an already mounted book refreshes the list once and leaves its editor alone', async () => {
+    const name = '大总结世界书';
+    const f = fixture({ books: { [name]: { entries: {} } }, active: [name] });
+    let lists = 0, reloads = 0;
+    const refresh = f.context.updateWorldInfoList;
+    f.context.updateWorldInfoList = async () => { lists++; await refresh(); };
+    f.context.reloadWorldInfoEditor = () => { reloads++; };
+    await f.sandbox.syncCurrentArchive();
+    assert.equal(lists, 1);
+    assert.equal(reloads, 0);
+    assert.equal(f.calls.save, 0);
+});
+
 test('does not report success when a save only populates the cache; retries can recover', async () => {
     const f = fixture({ saveFails: true });
     await assert.rejects(f.sandbox.ensureWorldBook(), /没有确认创建/);

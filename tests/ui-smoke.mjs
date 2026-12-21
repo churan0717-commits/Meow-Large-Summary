@@ -105,6 +105,18 @@ for(const [key,label] of [['failBudget','模拟世界书预算不足'],['truncat
 const editOld=document.createElement('button');editOld.id='fixture-edit-old';editOld.textContent='修改已总结的旧剧情';
 editOld.onclick=async()=>{context.chat[0].mes+='旧剧情已纠正。';persist();await eventSource.emit(eventTypes.MESSAGE_UPDATED,0);};
 document.querySelector('#fixture-controls').append(editOld);
+for (const visible of [false, true]) {
+ const branch=document.createElement('button');
+ branch.textContent=visible?'从可见原文分支':'从隐藏楼层分支';
+ branch.onclick=async()=>{
+  context.chatId='分支 '+Date.now();
+  context.chat=structuredClone(context.chat.slice(0,visible?6:24));
+  if(visible)for(const message of context.chat)message.is_system=false;
+  context.chatMetadata={...structuredClone(context.chatMetadata),integrity:context.chatId};
+  persist();await eventSource.emit(eventTypes.CHAT_CHANGED);
+ };
+ document.querySelector('#fixture-controls').append(branch);
+}
 const bookName=()=>context.extensionSettings.auto_large_summary.worldBookName;
 const deleteBook=document.createElement('button');deleteBook.id='fixture-delete-book';deleteBook.textContent='删除大总结世界书';
 deleteBook.onclick=async()=>{await fetch('/fixture/delete',{method:'POST',body:JSON.stringify({name:bookName()})});await context.updateWorldInfoList();};

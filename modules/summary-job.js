@@ -39,7 +39,7 @@ export function createSummaryJobStore(storage = () => globalThis.localStorage) {
 
 // Keep real floor labels; a single oversized message is split without discarding
 // text, preferably at a paragraph boundary. Never modify the host chat to batch.
-export async function splitSummarySources(sources, fits, check = () => {}) {
+async function splitBalancedSources(sources, fits, check = () => {}) {
     const chunks = [];
     const visit = async group => {
         check();
@@ -90,6 +90,66 @@ export async function splitSummarySources(sources, fits, check = () => {}) {
     return chunks;
 }
 
+// Start at the previous batch size. Uniform inputs usually need just two
+// checks, while exponential growth and bisection handle a change in density.
+async function fittingPrefix(length, guess, candidate, fits, check) {
+    let low = 0, high = length + 1;
+    let probe = Math.min(guess, length);
+    while (low + 1 < high) {
+        check();
+        if (await fits(candidate(probe))) low = probe;
+        else high = probe;
+        if (low === guess && high === length + 1) probe = low + 1;
+        else if (high === length + 1) probe = Math.min(length, low * 2);
+        else probe = Math.floor((low + high) / 2);
+    }
+    return low;
+}
+
+// Fill each request with consecutive whole floors, including during merge rounds.
+export async function splitSummarySources(sources, fits, check = () => {}) {
+    const floors = sources.filter(source => source.text.trim());
+    const blocks = floors.map(source => `【${source.label}】\n${source.text}`);
+    const chunks = [];
+    let width = 1;
+    for (let start = 0; start < blocks.length;) {
+        const remaining = blocks.length - start;
+        const batch = size => blocks.slice(start, start + size).join('\n\n');
+        const size = await fittingPrefix(remaining, width, batch, fits, check);
+        if (size) {
+            chunks.push(batch(size));
+            start += size;
+            width = size;
+            continue;
+        }
+        const { label, text } = floors[start];
+        let offset = 0, guess = 4096;
+        for (let part = 1; offset < text.length; part++) {
+            const header = `【${label}${part > 1 ? ` · 续 ${part}` : ''}】\n`;
+            const fragment = length => header + text.slice(offset, offset + length);
+            let length = await fittingPrefix(text.length - offset, guess, fragment, fits, check);
+            if (offset + length === text.length) {
+                // Pack the final fragment together with subsequent whole floors.
+                blocks[start] = fragment(length);
+                break;
+            }
+            guess = Math.max(1, length);
+            if (/[\uD800-\uDBFF]/.test(text.charAt(offset + length - 1))) {
+                length--;
+                if (length > 0 && !await fits(fragment(length))) length = 0;
+            }
+            if (length <= 0) throw new Error('总结模板或单个字符已超出可用输入空间，请增大上下文。');
+            const tail = Math.floor(length * 0.9);
+            const newline = text.slice(offset + tail, offset + length).lastIndexOf('\n');
+            if (newline >= 0 && await fits(fragment(tail + newline + 1))) length = tail + newline + 1;
+            chunks.push(fragment(length));
+            offset += length;
+        }
+        width = 1;
+    }
+    return chunks;
+}
+
 // Cache only complete, validated responses. Partial streams stay in the existing
 // draft store. Retrying save or a later segment never regenerates earlier steps.
 export async function generateSummaryJob({ job, sources, background = '', merge, combineNewSegments = false, promptFor, count,
@@ -119,18 +179,29 @@ export async function generateSummaryJob({ job, sources, background = '', merge,
         save(job);
         return text;
     };
-    const all = sources.map(source => `【${source.label}】\n${source.text}`).join('\n\n');
     // Avoid tokenizer calls on small ordinary summaries. UTF-8 byte length is
     // bounded by three bytes per UTF-16 code unit (including surrogate pairs).
-    const small = (all.length + background.length + promptFor('').length) * 3 <= budget;
-    if (nativeGenerate && (small || await fits(background + '\n\n' + all))) {
+    let useNative = false;
+    if (nativeGenerate) {
+        const all = sources.map(source => `【${source.label}】\n${source.text}`).join('\n\n');
+        useNative = (all.length + background.length + promptFor('').length) * 3 <= budget || await fits(background + '\n\n' + all);
+    }
+    if (useNative) {
         job.result = await complete(job.signature, '生成总结', true);
     } else {
-        job.segmented = true;
-        save(job);
-        const chunks = await splitSummarySources(sources, fits, check);
-        job.total = chunks.length;
-        save(job);
+        // Jobs saved before packed batching must reproduce their original
+        // prompts so completed source and merge steps can still be reused.
+        if (!job.segmented) {
+            job.segmented = true;
+            job.batching = 'packed';
+            save(job);
+        }
+        const split = job.batching === 'packed' ? splitSummarySources : splitBalancedSources;
+        const chunks = await split(sources, fits, check);
+        if (job.total !== chunks.length) {
+            job.total = chunks.length;
+            save(job);
+        }
         let results = [];
         for (const [index, chunk] of chunks.entries()) {
             results.push(await complete(promptFor(chunk), `第 ${index + 1}/${chunks.length} 段`));
@@ -143,7 +214,7 @@ export async function generateSummaryJob({ job, sources, background = '', merge,
             for (let round = 0; results.length > 1 || !await fits(results[0], true); round++) {
                 if (round >= 6) throw new Error('分段结果仍过长，请精简总结模板后重新开始；已完成正文保留。');
                 const label = merge ? '已有总结' : '本轮笔记';
-                const groups = await splitSummarySources(results.map((text, index) => ({ label: `${label} ${index + 1}`, text })), text => fits(text, true), check);
+                const groups = await split(results.map((text, index) => ({ label: `${label} ${index + 1}`, text })), text => fits(text, true), check);
                 const next = [];
                 for (const [index, group] of groups.entries()) {
                     next.push(await complete(promptFor(group, true), `合并结果 ${index + 1}/${groups.length}`));

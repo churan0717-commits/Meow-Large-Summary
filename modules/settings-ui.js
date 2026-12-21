@@ -63,9 +63,9 @@ export function settingsMarkup(version) {
               <button type="button" class="menu_button als-primary als-run"><span>立即总结</span>${uiIcon('arrow')}</button>
               <p class="als-progress-note als-help" role="status" hidden></p>
 
-              <p class="als-help als-source-warning" role="status" hidden>原文已改变，可选择更新记忆或保留现有总结继续使用。</p>
-              <button type="button" class="menu_button als-rebuild" hidden>更新记忆（从有效总结接续）</button>
-              <button type="button" class="menu_button als-retain-memory" hidden>不重构，保留现有总结</button>
+              <p class="als-help als-source-warning" role="status" hidden>已保留当前总结，里面可能还有删改前的剧情。</p>
+              <button type="button" class="menu_button als-rebuild" hidden>按最新原文更新</button>
+              <button type="button" class="menu_button als-retain-memory" hidden>保留当前总结</button>
             </section>
             <section class="als-current-settings" aria-labelledby="als-current-settings-title">
               <div class="als-section-heading"><h3 id="als-current-settings-title">当前设置</h3><button type="button" class="als-text-button als-go-settings" aria-controls="als-panel-settings">自定义设置 ${uiIcon('arrow')}</button></div>
@@ -117,13 +117,14 @@ export function settingsMarkup(version) {
             </section>
             <section class="als-form-section"><h4>自动与保留</h4>
               <label class="als-switch als-switch-row"><span><strong>自动总结</strong><small>达到阈值时自动整理；关闭后仍可手动总结。</small></span><input class="als-auto-enabled" type="checkbox" aria-label="自动总结"><span class="als-switch-track" aria-hidden="true"></span></label>
+              <label class="als-switch als-switch-row"><span><strong>Lite 轻量检查</strong><small>复用本轮输入和回复估算 token，计数期间可继续发送。关闭后按完整上下文检查。</small></span><input class="als-lite-checks" type="checkbox" aria-label="Lite 轻量检查"><span class="als-switch-track" aria-hidden="true"></span></label>
               <div class="als-grid"><label class="als-field">触发 token 数<input class="text_pole als-threshold" type="number" min="1" step="1000"></label><label class="als-field">保留最近消息条数<input class="text_pole als-keep" type="number" min="1" step="1"></label></div>
               <small class="als-keep-help als-help">保留数量决定总结保存后的隐藏边界。</small>
               <p class="als-help als-budget-warning" role="status" hidden></p>
             </section>
             <section class="als-form-section"><h4>Token 额度</h4>
-              <div class="als-grid"><label class="als-field">单次输入上限<select class="text_pole als-input-cap"><option value="context">一次总结（默认）</option><option value="seg60k">分段 · 每段 6 万</option><option value="safe">分段 · 每段 2.4 万</option><option value="custom">自定义</option></select></label><label class="als-field als-input-cap-tokens-field" hidden>自定义上限 token<input class="text_pole als-input-cap-tokens" type="number" min="4000" step="1000"></label></div>
-              <p class="als-help">默认一次发送、一次总结完，最省调用次数。原文超过上限时才会分段，每段调用一次模型：主连接上下文较小、或自定义渠道报的上下文不准时，选分段档。无论哪档，都不超过主连接上限的 70%。</p>
+              <label class="als-field">单批输入预算（token）<input class="text_pole als-input-cap-tokens" type="number" min="4000" step="1"></label>
+              <p class="als-help">单批预算包含总结模板和原文。读到主连接可用输入容量时，最多使用其 70%；内容能放进一批时只生成一次。</p>
               <label class="als-field">常用压缩目标 token<input class="text_pole als-compress-target" type="number" min="500" step="1"></label>
               <p class="als-help">压缩弹窗会预填这个数，开始前可为本次调整。</p>
             </section>

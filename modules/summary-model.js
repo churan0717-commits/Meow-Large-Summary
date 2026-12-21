@@ -112,6 +112,33 @@ export function branchRecords(records, chat) {
     return inherited;
 }
 
+// Skipped parent records never belong to the child. Only hidden text beyond
+// the verified prefix needs a decision before a normal visible-only summary.
+export function hasHiddenGap(chat, sourceEnd) {
+    for (let i = Number.isInteger(sourceEnd) ? sourceEnd + 1 : 0; i < chat.length; i++) {
+        if (chat[i]?.is_system && String(chat[i].mes ?? '').trim()) return true;
+    }
+    return false;
+}
+
+export function memoryReview(archive, hasMemory) {
+    if (archive?.sourceChanged) return {
+        title: '记忆待确认',
+        reason: hasMemory ? '已有总结对应的原文已改变。可以按最新原文更新，或保留当前总结继续聊。' : '原文已改变，可以按最新原文更新。',
+        action: '按最新原文更新', keep: hasMemory ? '保留当前总结' : '',
+    };
+    if (!archive?.branch?.needsRebuild) return null;
+    return hasMemory ? {
+        title: '分支有隐藏原文',
+        reason: '已继承分叉前的总结，还有隐藏剧情未整理。可以补上这部分，或只保留已继承的总结。',
+        action: '接着总结本分支', keep: '保留当前总结',
+    } : {
+        title: '分支有隐藏原文',
+        reason: '本分支没有可继承的总结。可以连同隐藏楼层一起总结，或跳过这些楼层。',
+        action: '总结本分支原文', keep: '跳过隐藏楼层',
+    };
+}
+
 export function archiveTransition(archive, current, integrity) {
     if (!archive.archiveId || (archive.cardKey && archive.cardKey !== current.cardKey)) return 'new';
     if (archive.chatIntegrity && integrity && archive.chatIntegrity !== integrity) return 'branch';
@@ -128,9 +155,9 @@ export function visibilityChanges(chat, end) {
     }]);
 }
 
-// The executor and overview share this boundary; hidden/empty history cannot
-// trigger a new summary. A saved operation may still need its hide retried.
-export function summaryScope(chat, keep, cursor = -1, pendingHideEnd = -1) {
+// Automatic runs need older work. Manual runs can also save a short chat
+// without hiding anything. Never offer the same short range twice.
+export function summaryScope(chat, keep, cursor = -1, pendingHideEnd = -1, manualSourceEnd = null) {
     const keepRecent = Math.max(1, Math.floor(Number(keep) || 1));
     const coveredFrom = Math.max(0, cursor + 1);
     let coveredTo = -1;
@@ -150,7 +177,11 @@ export function summaryScope(chat, keep, cursor = -1, pendingHideEnd = -1) {
         if (index <= coveredTo) candidateCount++;
         if (!eligible && index >= coveredFrom && index <= coveredTo && String(message.mes ?? '').trim()) eligible = true;
     }
-    const range = eligible ? { coveredFrom, coveredTo, keepRecent } : null;
+    // A copied chat may have only a visible tail after the user skips hidden
+    // originals. It has the same manual option as an entirely short chat.
+    const visibleTail = cursor < 0 && !candidateCount && Number.isInteger(manualSourceEnd)
+        && chat.some((message, index) => index > manualSourceEnd && message && !message.is_system && String(message.mes ?? '').trim());
+    const range = eligible || visibleTail ? { coveredFrom, coveredTo: visibleTail ? -1 : coveredTo, keepRecent } : null;
     const hideEnd = Math.max(pendingHideEnd, range?.coveredTo ?? -1);
     if (hideEnd > pendingHideEnd) pendingCount = candidateCount;
     return { range, coveredTo, hideEnd, hiddenCount, pendingCount, keptCount: messageCount - hiddenCount - pendingCount,
@@ -177,8 +208,8 @@ export function automaticStatus(settings, archive, journal, { hasChat, busy, has
     if (!hasChat) return { label: '等待聊天', reason: '请先打开单人聊天存档。' };
     if (busy) return { label: '处理中', reason: '当前操作结束后更新自动总结状态。' };
     if (archive?.pendingContinuation) return { label: '等待导入确认', reason: '接续总结尚未写入当前聊天的世界书条目，可重试导入。' };
-    if (archive?.sourceChanged) return { label: '记忆待确认', reason: '原文已改变，可更新记忆，或选择保留现有总结。' };
-    if (archive?.branch?.needsRebuild) return { label: '等待更新', reason: '当前分支需要确认可复用的记忆，可在记录中查看。' };
+    const review = memoryReview(archive, archive?.round > 0);
+    if (review) return { label: review.title, reason: review.reason };
     if (archive?.pendingSummarySave) return { label: '等待保存确认', reason: '请刷新世界书状态，确认上次总结是否已保存。' };
     if (journal?.combinedRestorePending && !journal.messagesRestored) return { label: '等待恢复原文', reason: '总结已撤销，请继续完成本次原文恢复。' };
     if (journal?.phase === 'saved' && !journal.messagesRestored) return { label: '等待隐藏', reason: '总结已保存，请只重试隐藏，无需重新生成。' };
@@ -190,7 +221,7 @@ export function automaticStatus(settings, archive, journal, { hasChat, busy, has
     const threshold = Number(settings.threshold);
     const count = archive?.lastPromptTokens;
     if (Number.isFinite(count) && count < threshold) {
-        return { label: '自动模式', active: true, reason: `最近上下文为 ${count.toLocaleString()} token，尚未达到 ${threshold.toLocaleString()} token 的自动总结阈值。` };
+        return { label: '自动模式', active: true, reason: `最近上下文${archive.liteEstimate ? '约' : '为'} ${count.toLocaleString()} token，尚未达到 ${threshold.toLocaleString()} token 的自动总结阈值。` };
     }
     if (archive?.autoTriggerArmed === false) {
         return { label: '等待重新触发', reason: '上次已触发总结。上下文降到阈值以下后会重新等待下次自动触发，也可以立即手动总结。' };

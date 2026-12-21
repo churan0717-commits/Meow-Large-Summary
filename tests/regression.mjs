@@ -1207,8 +1207,22 @@ for (const scenario of ['short', 'hidden', 'empty', 'partial-hidden']) {
         if (scenario === 'empty') f.context.chat.slice(0, 10).forEach(message => { message.mes = ' '; });
         if (scenario.includes('hidden')) f.context.chat.slice(0, scenario === 'hidden' ? 30 : 5).forEach(message => { message.is_system = true; });
         const c = overviewControls(f);
-        assert.equal(c('.als-run').disabled, scenario !== 'partial-hidden');
-        await f.api.runLargeSummary({ manual: true });
+        assert.equal(c('.als-run').disabled, !['short', 'partial-hidden'].includes(scenario));
+        if (scenario === 'short') assert.equal(f.api.evaluate('eligibleUncoveredRange(getContext(), {archive:{}}, false)'), null);
+        const saved = await f.api.runLargeSummary({ manual: true });
+        if (scenario === 'short') {
+            assert.equal(saved, true);
+            assert.equal(bookEntry(f).extensions.auto_large_summary.sourceEnd, 9);
+            assert.equal(bookEntry(f).extensions.auto_large_summary.coveredTo, -1);
+            assert.equal(c('.als-run').disabled, true);
+            f.api.state().settings.keepRecent = 3;
+            f.api.evaluate('syncActionState()');
+            assert.equal(c('.als-run').disabled, true, 'changing the hide boundary cannot re-send the same short chat');
+            f.api.state().settings.keepRecent = 20;
+            f.context.chat.push({ mes: '多一条新消息' });
+            f.api.evaluate('syncActionState()');
+            assert.equal(c('.als-run').disabled, false);
+        }
         assert.equal(f.executed.length, scenario === 'partial-hidden' ? 1 : 0);
         if (scenario === 'partial-hidden') assert.match(c('.als-summary-result').textContent, /本次新隐藏 5 条/);
         if (scenario === 'hidden') assert.equal(c('.als-keep-count').textContent, '0 条');
@@ -3186,6 +3200,68 @@ test('automatic trigger can be off while manual summaries still save and hide be
     assert.equal(bookEntry(f).extensions.auto_large_summary.coveredTo, 9);
 });
 
+test('Lite uses the sent messages and continuation delta, with no preview or send lock', async () => {
+    const f = await fixture({ threshold: 150 });
+    await f.api.evaluate('ensureArchive()');
+    assert.equal(f.api.state().settings.liteChecks, true);
+    const archive = f.context.chatMetadata.auto_large_summary;
+    const seen = [];
+    let count = 200;
+    f.context.countForTest = messages => { seen.push(messages); return count; };
+    f.api.evaluate(`__fixtures.runs = 0; runLargeSummary = async () => { __fixtures.runs++; };
+        const check = checkLiteReply; checkLiteReply = pending => (__fixtures.checked = check(pending));`);
+    const turn = async type => {
+        f.api.onGenerationAfterCommands(type, {}, false);
+        f.api.onFinalPromptData({ prompt: [{ role: 'system', content: 'before formatting' }] }, false);
+        f.api.onMainApiRequest({ type, messages: [{ role: 'user', content: 'sent input' }] });
+        if (type === 'continue') f.context.chat.at(-1).mes += '续写';
+        f.api.evaluate(`onMessageReceived(29, "${type}"); onGenerationEnded();`);
+        assert.equal(f.api.state().sendLockDepth, 0);
+        await new Promise(resolve => setTimeout(resolve, 5));
+        await f.sandbox.__fixtures.checked;
+    };
+    await turn('normal');
+    assert.equal(f.sandbox.__fixtures.runs, 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(seen[0])), [
+        { role: 'user', content: 'sent input' }, { role: 'assistant', content: '楼层 29' },
+    ]);
+    count = 90;
+    archive.autoTriggerArmed = false;
+    archive.summaryStillOverThreshold = true;
+    await turn('continue');
+    assert.equal(seen[1].at(-1).content, '续写');
+    assert.equal(archive.lastPromptTokens, 90);
+    assert.equal(archive.autoTriggerArmed, true);
+    assert.equal(archive.summaryStillOverThreshold, false);
+    f.api.evaluate('scheduleVisibilityRefresh()');
+    assert.equal(f.api.evaluate('visibilityRefreshTimer'), null);
+});
+
+test('new input, edits and archive switches discard an in-flight Lite count without blocking a send', async () => {
+    for (const change of ['send', 'edit', 'switch']) {
+        const f = await fixture();
+        await f.api.evaluate('ensureArchive()');
+        const archive = f.context.chatMetadata.auto_large_summary;
+        let finish;
+        f.context.getTokenCountAsync = () => new Promise(resolve => { finish = resolve; });
+        f.api.evaluate('__fixtures.runs = 0; runLargeSummary = async () => { __fixtures.runs++; };');
+        f.api.onGenerationAfterCommands('normal', {}, false);
+        f.api.onFinalPromptData({ prompt: 'text completion input' }, false);
+        const checked = f.api.evaluate('checkLiteReply({ ...pendingGeneration, replyIndex: 29 })');
+        const event = f.event('keydown', '下一句');
+        f.api.blockSendInput(event);
+        assert.equal(event.prevented, false);
+        if (change === 'send') f.api.onGenerationAfterCommands('normal', {}, false);
+        if (change === 'edit') f.api.evaluate('onChatContentChanged(0)');
+        if (change === 'switch') f.setContext({ ...f.context, chatId: 'chat-b', chatMetadata: {} });
+        finish(90000);
+        await checked;
+        assert.equal(archive.lastPromptTokens, undefined);
+        assert.equal(f.sandbox.__fixtures.runs, 0);
+        assert.equal(f.api.state().sendLockDepth, 0);
+    }
+});
+
 test('auto preference is persisted independently and legacy settings keep automatic behavior', async () => {
     const f = await fixture();
     assert.equal(f.api.state().settings.autoEnabled, true);
@@ -3268,6 +3344,152 @@ test('a fresh branch receives its own identity and never inherits summaries exte
     const parentAfter = f.sandbox.__fixtures.book().entries[parent.uid];
     assert.equal(parentAfter.content, parent.content);
     assert.deepEqual(parentAfter.extensions, parent.extensions);
+});
+
+async function openTruncatedBranch({ visible = false, partial = false } = {}) {
+    const f = await fixture({ keepRecent: 12 });
+    f.prepareSummary();
+    f.api.evaluate('requestMainApiSummary = async () => "主线第一轮";');
+    assert.equal(await f.api.runLargeSummary(), true);
+    if (partial) {
+        f.context.chat.push(...Array.from({ length: 22 }, (_, i) => ({ mes: '主线追加 ' + i })));
+        f.api.evaluate('requestMainApiSummary = async () => "主线第二轮";');
+        assert.equal(await f.api.runLargeSummary(), true);
+    }
+    const parent = structuredClone(bookEntry(f));
+    const child = { ...f.context, chat: structuredClone(f.context.chat.slice(0, partial ? 37 : 24)),
+        chatMetadata: structuredClone(f.context.chatMetadata), chatId: 'branch-24' };
+    if (visible) child.chat.forEach(message => { message.is_system = false; });
+    f.setContext(child);
+    const c = overviewControls(f);
+    f.controls.set('.als-next-action', { dataset: {} });
+    f.api.evaluate(`prepareWorldBook = async () => __fixtures.book(); updateWorldBookStatus = async () => {};
+        requestMainApiSummary = async (_, prompt, options) => {
+            __fixtures.sent = { prompt, sourceOnly: options.sourceOnly };
+            return '只属于分支';
+        };`);
+    await f.api.evaluate('syncCurrentArchive()');
+    return { f, c, child, parent, archive: child.chatMetadata.auto_large_summary };
+}
+
+test('visible branches, including stuck 1.8.3 copies, work as fresh chats with no parent injection', async () => {
+    const { f, c, archive, parent } = await openTruncatedBranch({ visible: true });
+    assert.equal(archive.branch.needsRebuild, false);
+    archive.branch.needsRebuild = true;
+    await f.api.evaluate('syncCurrentArchive()');
+    assert.equal(archive.branch.needsRebuild, false);
+    assert.equal(c('.als-run').hidden, false);
+    assert.equal(c('.als-run').disabled, false);
+    assert.equal(c('.als-retain-memory').hidden, true);
+    assert.deepEqual(litUids(f), []);
+    assert.equal(f.api.evaluate('canSummarize(getContext(), true)'), true);
+    assert.equal(await f.api.runLargeSummary({ manual: true }), true);
+    assert.equal(bookEntry(f).content, '只属于分支');
+    assert.deepEqual(f.sandbox.__fixtures.book().entries[parent.uid], parent);
+});
+
+for (const partial of [false, true]) {
+    test(`branch review only sends confirmed originals after the last matching record (partial=${partial})`, async () => {
+        const { f, c, child, archive, parent } = await openTruncatedBranch({ partial });
+        const before = structuredClone(child.chat);
+        const writes = f.writes.length;
+        assert.equal(archive.branch.needsRebuild, true);
+        assert.equal(c('.als-next-action').dataset.target, '.als-rebuild');
+        assert.equal(c('.als-next-action').disabled, false);
+        assert.equal(c('.als-retain-memory').hidden, false);
+        assert.equal(c('.als-retain-memory').textContent, partial ? '保留当前总结' : '跳过隐藏楼层');
+        assert.equal(f.api.evaluate('canSummarize(getContext(),true)'), false);
+        let question;
+        f.sandbox.window.confirm = message => { question = message; return false; };
+        const run = () => f.api.runLargeSummary({ operation: 'rebuild', confirmUpdate: true });
+        assert.equal(await run(), false);
+        assert.match(question, partial ? /第 30 层.*\n.*7 条已隐藏/ : /从头整理.*\n.*18 条已隐藏/);
+        assert.equal(f.sandbox.__fixtures.sent, undefined);
+        assert.equal(f.writes.length, writes);
+        assert.deepEqual(child.chat, before);
+        f.sandbox.window.confirm = () => true;
+        assert.equal(await run(), true);
+        const sent = f.sandbox.__fixtures.sent;
+        assert.equal(sent.sourceOnly, true);
+        if (partial) {
+            assert.match(sent.prompt, /主线第一轮/);
+            assert.match(sent.prompt, /主线追加 6/);
+            assert.doesNotMatch(sent.prompt, /主线第二轮|主线追加 7|楼层 0/);
+        } else {
+            assert.match(sent.prompt, /楼层 0/);
+            assert.match(sent.prompt, /楼层 23/);
+            assert.doesNotMatch(sent.prompt, /主线第一轮|楼层 24/);
+        }
+        assert.equal(bookEntry(f).content, '只属于分支');
+        assert.equal(archive.branch.needsRebuild, false);
+        assert.deepEqual(litUids(f), [bookEntry(f).uid]);
+        assert.deepEqual(f.sandbox.__fixtures.book().entries[parent.uid], parent);
+    });
+
+    test(`branch decision to skip hidden text survives reload without changing visibility or calling the model (partial=${partial})`, async () => {
+        const { f, child, archive } = await openTruncatedBranch({ partial });
+        const before = structuredClone(child.chat);
+        const writes = f.writes.length;
+        const save = child.saveMetadata;
+        child.saveMetadata = async () => { throw new Error('metadata failed'); };
+        assert.equal(await f.api.evaluate('retainCurrentMemory()'), false);
+        assert.equal(archive.branch.needsRebuild, true);
+        child.saveMetadata = save;
+        assert.equal(await f.api.evaluate('retainCurrentMemory()'), true);
+        await f.api.evaluate('syncCurrentArchive()');
+        assert.equal(archive.branch.needsRebuild, false);
+        assert.equal(f.api.evaluate('canSummarize(getContext(), true)'), true);
+        assert.equal(bookEntry(f)?.content, partial ? '主线第一轮' : undefined);
+        assert.equal(f.writes.length, writes);
+        assert.deepEqual(child.chat, before);
+        assert.equal(f.sandbox.__fixtures.sent, undefined);
+    });
+}
+
+test('a branch can summarize its visible tail after skipping hidden originals without a new hide command', async () => {
+    const { f, c, child } = await openTruncatedBranch();
+    assert.equal(await f.api.evaluate('retainCurrentMemory()'), true);
+    assert.equal(c('.als-run').hidden, false);
+    assert.equal(c('.als-run').disabled, false);
+    const before = structuredClone(child.chat), commands = f.executed.length;
+    assert.equal(await f.api.runLargeSummary({ manual: true }), true);
+    assert.equal(f.sandbox.__fixtures.sent.sourceOnly, false);
+    assert.equal(f.executed.length, commands);
+    assert.deepEqual(child.chat, before);
+    assert.equal(c('.als-run').disabled, true);
+});
+
+test('branch recovery keeps only verified hide ownership and releases the old gate on unhide', async () => {
+    const { f, child, archive } = await openTruncatedBranch();
+    assert.equal(archive.summaryHidden.changes.length, 18);
+    child.chat[22].is_system = true;
+    assert.equal(await f.api.evaluate('restoreOrphanedMessages()'), true);
+    assert.equal(child.chat[22].is_system, true);
+    assert.equal(f.executed.at(-1), '/unhide 0-17');
+    assert.equal(archive.branch.needsRebuild, false);
+});
+
+test('confirmed update without a checkpoint resumes with the original prompt, then can be undone', async () => {
+    const f = await fixture({ autoEnabled: false });
+    f.prepareSummary();
+    assert.equal(await f.api.runLargeSummary({ manual: true }), true);
+    const previous = bookEntry(f).content;
+    f.context.chat[0].mes = '更正过的开场';
+    f.api.evaluate(`onChatContentChanged();
+        requestMainApiSummary = async (_, prompt) => { __fixtures.sent = prompt; throw new Error('unavailable'); };`);
+    let confirms = 0;
+    f.sandbox.window.confirm = () => { confirms++; return true; };
+    assert.notEqual(await f.api.runLargeSummary({ operation: 'rebuild', confirmUpdate: true }), true);
+    assert.equal(bookEntry(f).content, previous);
+    assert.match(f.sandbox.__fixtures.sent, /更正过的开场/);
+    assert.ok(!f.sandbox.__fixtures.sent.includes(previous));
+    f.api.evaluate(`requestMainApiSummary = async (_, prompt) => prompt === __fixtures.sent ? '新记忆' : '';`);
+    assert.equal(await f.api.evaluate('resumeSummaryJob()'), true);
+    assert.equal(confirms, 1);
+    assert.equal(bookEntry(f).content, '新记忆');
+    await f.api.evaluate('recoverLatestSummary("undo")');
+    assert.equal(bookEntry(f).content, previous);
+    assert.equal(f.context.chatMetadata.auto_large_summary.sourceChanged, true);
 });
 
 test('ordinary new chats start without memory; explicitly importing a same-card summary creates an independent first record', async () => {
@@ -3441,7 +3663,7 @@ test('renaming a chat with the same host integrity preserves identity and histor
     assert.equal(after.archive.branch, undefined);
 });
 
-test('legacy copied metadata is isolated and requires explicit reconstruction when source endpoints are unknown', async () => {
+test('legacy copied metadata without source endpoints is isolated and visible originals can be summarized immediately', async () => {
     const f = await fixture();
     await f.api.evaluate('ensureArchive()');
     const entry = ownedSummaryEntry(0, 'archive-a');
@@ -3450,7 +3672,9 @@ test('legacy copied metadata is isolated and requires explicit reconstruction wh
     const info = await f.api.evaluate('ensureArchive()');
     await f.api.evaluate('(async () => initializeBranchArchive(getContext(), await ensureArchive(), __fixtures.book()))()');
     assert.notEqual(info.archive.archiveId, 'archive-a');
-    assert.equal(info.archive.branch.needsRebuild, true);
+    assert.equal(info.archive.branch.needsRebuild, false);
+    assert.equal(info.archive.round, 0);
+    assert.equal(f.api.evaluate('canSummarize(getContext(), true)'), true);
     assert.equal(Object.keys(f.writes.at(-1).data.entries).length, 1);
 });
 
@@ -4355,27 +4579,29 @@ test('silent native model requests time out, release controls and retain a retry
 
 // ── 1.6.0：单次输入上限、压缩总结、MoM 大总结风格、单次模板 ──
 
-test('input cap: one-shot by default, 60000 / 24000 segment tiers, custom, never above 70% of the host', async () => {
-    const f = await fixture();
-    const budget = (cap, host, tokens = 100000) => f.api.evaluate(`settings.inputCap = '${cap}'; settings.inputCapTokens = ${tokens}; summaryInputBudget(${host})`);
-    assert.equal(budget('context', 1000000), 700000);
-    assert.equal(budget('context', null), 60000, 'unknown host capacity uses 60000');
-    assert.equal(budget('seg60k', 1000000), 60000);
-    assert.equal(budget('seg60k', 50000), 35000);
-    assert.equal(budget('safe', 1000000), 24000, 'safe keeps the 1.5.0 budget');
-    assert.equal(budget('safe', 20000), 14000);
-    assert.equal(budget('safe', null), 24000);
-    assert.equal(budget('custom', 1000000, 100000), 100000);
-    assert.equal(budget('custom', 50000, 100000), 35000);
+test('one numeric batch budget migrates once, can be edited independently, and respects host headroom', async () => {
+    for (const [mode, expected] of [['safe', 24000], ['seg60k', 60000], ['context', 100000], ['custom', 83001]]) {
+        const f = await fixture({ inputCap: mode, inputCapTokens: 83001, threshold: 80000 });
+        assert.equal(f.api.state().settings.batchInputTokens, expected);
+        assert.equal(f.api.evaluate('summaryInputBudget(null)'), expected);
+        assert.equal(f.api.evaluate('summaryInputBudget(20000)'), 14000);
+        assert.equal(f.api.evaluate('summaryInputBudget(null, true)'), 60000, 'pre-upgrade automatic job');
+        assert.equal(f.api.evaluate('summaryInputBudget(1000000, true)'), 700000);
+        f.api.evaluate('settingsDraft.batchInputTokens = 92001; scheduleChatSync = async () => {};');
+        await f.api.saveSettingsDraft();
+        const reload = await fixture(f.savedPreferences.at(-1).auto_large_summary);
+        assert.equal(reload.api.state().settings.threshold, 80000);
+        assert.equal(reload.api.evaluate('summaryInputBudget(1000000)'), 92001);
+    }
 });
 
-test('fresh installs default to MoM style, eight retained messages, an 80000-token trigger, one-shot summaries and a 10000-token compression target', async () => {
+test('fresh installs default to MoM style, eight retained messages, a 100000-token trigger and batch budget, and a 10000-token compression target', async () => {
     const f = await fixture({ __fresh: true });
     const s = f.api.state().settings;
     assert.equal(s.promptStyle, 'chronicle');
     assert.equal(s.keepRecent, 8);
-    assert.equal(s.threshold, 80000);
-    assert.equal(s.inputCap, 'context');
+    assert.equal(s.threshold, 100000);
+    assert.equal(s.batchInputTokens, 100000);
     assert.equal(s.compressTarget, 10000);
     assert.equal(s.prompt, defaultPrompt('chronicle', 'incremental'));
 });
@@ -4393,7 +4619,7 @@ test('missing styles default to MoM and keep old custom text in the traditional 
 test('settings normalization fills new templates and fields without touching saved custom prompts', async () => {
     const f = await fixture({ inputCap: 'huge', compressTarget: 'x', prompts: { incremental: '传统新增', merged: '传统合并' } });
     const s = f.api.state().settings;
-    assert.equal(s.inputCap, 'context');
+    assert.equal(s.batchInputTokens, 100000);
     assert.equal(s.compressTarget, 10000);
     assert.equal(s.prompts.incremental, '传统新增');
     assert.equal(s.prompts.merged, '传统合并');
@@ -4482,13 +4708,13 @@ test('compression resumes the final retry after a failure without exceeding thre
 });
 
 test('oversized saved memory is compressed in bounded segments with the target in each request', async () => {
-    const f = await fixture({ autoEnabled: false, inputCapTokens: 4000, compressTarget: 500 });
+    const f = await fixture({ autoEnabled: false, compressTarget: 500 });
     f.prepareSummary();
     f.api.evaluate(`requestMainApiSummary = async () => '旧总结'.repeat(3500);`);
     assert.equal(await f.api.runLargeSummary({ manual: true }), true);
     f.context.getTokenCountAsync = async text => text.length;
     const executed = f.executed.length;
-    f.api.evaluate(`settings.inputCap = 'custom'; requestMainApiSummary = async (_, prompt, options) => {
+    f.api.evaluate(`settings.batchInputTokens = 4000; requestMainApiSummary = async (_, prompt, options) => {
         if (!options.sourceOnly || !prompt.includes('目标：全文不超过 500 token') || prompt.length > 4000) throw new Error('invalid compression request');
         __fixtures.calls = (__fixtures.calls ?? 0) + 1;
         return prompt.includes('整合各段压缩结果') ? '合并后的压缩结果' : '该段的压缩结果';

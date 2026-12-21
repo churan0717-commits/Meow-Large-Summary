@@ -1,9 +1,12 @@
 import { LEGACY_DEFAULT_PROMPT, DEFAULT_PROMPT, DEFAULT_MERGED_PROMPT, DEFAULT_SETTINGS, PROMPT_STYLE_LABELS, TEMPLATE_MODES, defaultPrompt, promptTemplates, migrateDefaultPrompt } from './modules/settings.js';
 import { settingsMarkup, uiIcon } from './modules/settings-ui.js';
-import { renderSummaryReader, memoryExcerpt } from './modules/summary-reader.js';
+import { readRunOptions, resetRunOptions, bindOverview, renderRunOptions, renderProgress, renderOverviewActions } from './modules/summary-overview.js';
+import { renderSummaryReader } from './modules/summary-reader.js';
 import { mountFloatingPanel } from './modules/floating-panel.js';
 import { nativeScript, chatCompletionApi, tokenizerApi, regexApi, worldInfoNames, inputTokenBudget, isTauriTavernHost } from './modules/host-api.js';
-import { activeRecords, archiveTransition, branchRecords, combineRecords, consecutiveRanges, createHistoryDigestReader, entryRevision, hasHiddenGap, historyDigest, memoryReview, memoryUpdateCheckpoint, messageFingerprint, recoveryMatches, sourceChangeAccepted, sourceDescription, summarySourceChanged, summaryScope, summaryResultText, automaticStatus, tokenComparisonText, textDigest, visibilityChanges } from './modules/summary-model.js';
+import { activeRecords, archiveTransition, branchRecords, combineRecords, consecutiveRanges, createHistoryDigestReader, entryRevision, historyDigest, memoryReview, memoryUpdateCheckpoint, messageFingerprint, recoveryMatches, sourceChangeAccepted, sourceDescription, summarySourceChanged, summaryScope, summaryResultText, automaticStatus, tokenComparisonText, textDigest, visibilityChanges } from './modules/summary-model.js';
+import { coveredCandidates, stageCoveredHide, finishVisibility } from './modules/summary-visibility.js';
+import { summaryPolicy, planSummaryScope } from './modules/summary-model.js';
 import { createCoveragePlan, captureCoverageSources, createCoverageVerifier, matchesRequestBody, thresholdBudgetWarning } from './modules/source-coverage.js';
 import { readWorldBook, saveVerifiedBook } from './modules/world-book.js';
 import { setTaskStage, taskLabel } from './modules/task-state.js';
@@ -15,13 +18,15 @@ import { buildSummaryMessages, buildSummaryTextPrompt, SUMMARY_TASK_INSTRUCTION 
 import { readSummaryStream, summaryResponseError, supportsSummaryStream } from './modules/summary-stream.js';
 import { applyGeminiShield, collectGoogleStream, geminiShieldInputEnabled, isGeminiTarget, readWholeBody, unwrapShieldOutput } from './modules/gemini-shield.js';
 import { downloadText } from './modules/text-export.js';
+import { planSummaryBudget, describeSummaryBudget, normalizeRounds, positiveTokenLimit, summaryPayloadText } from './modules/summary-budget.js';
 import { createIncompleteDraftStore } from './modules/incomplete-drafts.js';
-import { createSummaryJobStore, generateSummaryJob, summaryConnectionSignature } from './modules/summary-job.js';
+import { createSummaryJobStore, generateSummaryJob, isSaveOnlyJob, prepareSummaryJob, verifyLegacyJob, verifySummaryInputs, SummaryInputOverflow } from './modules/summary-job.js';
 
-const MODULE_NAME = 'auto_large_summary';
-const ENTRY_MARKER = 'auto_large_summary';
-const EXTENSION_VERSION = '1.9.0';
-const SECONDARY_MAX_TOKENS = 65536;
+import { MODULE_NAME, ENTRY_MARKER, resetArchive, bindArchiveIdentity, planBranchInheritance, releaseVisibleBranch, applyArchiveSnapshot } from './modules/summary-archive.js';
+import { entryMetadata, listOwnedEntries, isOwnedEntry, summaryComment, archiveRecords, hasWorldBookEdit, consolidateArchive } from './modules/summary-archive.js';
+import { backupMemory, backupMetadata, isStrippedSummary, buildEntryIndex, repairEntryMarkers, repairedEntryIds, adoptChatEntry, labelOrphanEntries } from './modules/summary-archive.js';
+
+const EXTENSION_VERSION = '1.10.0';
 const SUMMARY_INJECTION_ID = 'meow_large_summary_instruction';
 
 let settings;
@@ -39,14 +44,13 @@ let requestPreview = false;
 let thresholdCheckInProgress = false;
 let sendLockDepth = 0;
 const lockedControls = new Map();
-const SEND_CONTROL_SELECTOR = '#send_but, #option_continue, #option_regenerate, .swipe_left, .swipe_right, .als-settings input:not(.als-enabled), .als-settings .als-mode, .als-settings .als-style, .als-settings .als-api-mode, .als-model-select, .als-model-fetch, .als-settings .als-instruction-position, .als-settings .als-instruction-role, .als-settings .als-prompt, .als-run, .als-compact, .als-compress, .als-rebuild, .als-retain-memory, .als-retry-hide, .als-restore, .als-undo, .als-undo-restore, .als-settings-save, .als-settings-reset, .als-prompt-save, .als-prompt-use, .als-edit-running, .als-custom-template, .als-next-action, .als-prompt-reset, .als-delete-archive, .als-delete-round, .als-update-apply';
+const SEND_CONTROL_SELECTOR = '.als-batch-budget-mode, .als-compress-rounds, .als-clear-secondary, .als-once-options select, #send_but, #option_continue, #option_regenerate, .swipe_left, .swipe_right, .als-settings input:not(.als-enabled), .als-settings .als-mode, .als-settings .als-style, .als-settings .als-api-mode, .als-model-select, .als-model-fetch, .als-settings .als-instruction-position, .als-settings .als-instruction-role, .als-settings .als-prompt, .als-run, .als-compact, .als-compress, .als-rebuild, .als-retain-memory, .als-retry-hide, .als-restore, .als-undo, .als-undo-restore, .als-settings-save, .als-settings-reset, .als-prompt-save, .als-prompt-use, .als-edit-running, .als-custom-template, .als-next-action, .als-prompt-reset, .als-delete-archive, .als-delete-round, .als-update-apply';
 const worldBookPreparations = new Map();
 const MODE_LABELS = { incremental: '多次大总结', merged: '合并大总结' };
 // 编辑器里的模板槽位比运行模式多一个「压缩」
 const TEMPLATE_LABELS = { ...MODE_LABELS, compress: '压缩总结' };
 // 只读已有总结、不读新剧情、不隐藏楼层的操作
 const MERGE_ONLY = new Set(['compact', 'compress']);
-const COMPRESS_ROUNDS = 3;
 const DIRECTORY_PAGE_SIZE = 8;
 let directoryData = null;
 let directoryBookName = '';
@@ -97,18 +101,21 @@ const summaryJobStore = createSummaryJobStore();
 let externalRoute = null;
 let externalRouteDisplay = null;
 let externalRouteFailed = false;
+// Never copy a legacy key into a route. Only retire the old configuration
+// after a successful request using the host's own reference.
+let verifiedSecondaryRoute = null;
 const EXTERNAL_ROUTE_ERROR = '喵，外部线路未就绪（蓝图副 API 中心没载入或没配好），这次没有调用模型。';
 const EXTERNAL_ROUTE_FIELDS = ['chat_completion_source', 'model', 'secret_id', 'custom_url', 'custom_include_headers',
     'reverse_proxy', 'proxy_password', 'vertexai_region', 'zai_endpoint', 'siliconflow_endpoint', 'minimax_endpoint',
     'custom_prompt_post_processing', 'max_tokens', 'temperature'];
-const capabilities = Object.freeze(Object.assign(['runManual.template', 'compress', 'inputCap', 'geminiShield', 'externalRoute'], { externalRoute: true }));
-const SETTING_FIELDS = ['enabled', 'autoEnabled', 'liteChecks', 'streamSummary', 'geminiShieldInput', 'geminiShieldOutput', 'threshold', 'keepRecent', 'worldBookName', 'depth', 'mode', 'promptStyle', 'instructionPosition', 'instructionDepth', 'instructionRole', 'apiMode', 'secondaryUrl', 'secondaryKey', 'secondaryModel', 'secondaryModels', 'batchInputTokens', 'compressTarget'];
+const capabilities = Object.freeze(Object.assign(['runManual.template', 'runManual.hideAfter', 'compress', 'inputCap', 'geminiShield', 'externalRoute'], { externalRoute: true }));
+const SETTING_FIELDS = ['enabled', 'autoEnabled', 'liteChecks', 'streamSummary', 'geminiShieldInput', 'geminiShieldOutput', 'threshold', 'keepRecent', 'hideAfter', 'worldBookName', 'depth', 'mode', 'promptStyle', 'instructionPosition', 'instructionDepth', 'instructionRole', 'apiMode', 'secondaryUrl', 'secondaryKey', 'secondaryModel', 'secondaryModels', 'batchBudgetMode', 'batchInputTokens', 'secondaryMaxTokens', 'compressTarget', 'compressRounds'];
 const INSTRUCTION_POSITIONS = { tail: null, before: 2, after: 0, depth: 1 };
 
 function setStatus(message) {
     const status = ui?.querySelector('.als-status');
     const notice = ui?.querySelector('.als-notice');
-    if (notice) notice.hidden = /^(本次新隐藏 \d+ 条，保留原文 \d+ 条[，。]|自动总结已暂停，可手动总结|总结条目已同步|请选择角色卡的聊天存档|本轮上下文估算：|(?:当前存档|本轮回复后)上下文：)/.test(message);
+    if (notice) notice.hidden = /^(总结已保存，原文显隐保持不变|本次新隐藏 \d+ 条，保留原文 \d+ 条[，。]|自动总结已暂停，可手动总结|总结条目已同步|请选择角色卡的聊天存档|本轮上下文估算：|(?:当前存档|本轮回复后)上下文：)/.test(message);
     if (status) status.textContent = meowText(message);
     publishIntegrationState();
 }
@@ -117,8 +124,8 @@ function setStatus(message) {
 function integrationState() {
     const archive = getContext()?.chatMetadata?.[MODULE_NAME];
     const busy = Boolean(runInProgress || thresholdCheckInProgress || sendLockDepth || archiveEditInProgress || disabledCleanupPending || updateInProgress);
-    const routeMissing = settings?.apiMode === 'external' && (!externalRoute || externalRouteFailed);
-    const paused = Boolean(routeMissing || archive?.summaryStillOverThreshold || archive?.coverageBlocked || archive?.sourceChanged || archive?.branch?.needsRebuild || summaryJob(archive?.archiveId));
+    const policy = currentSummaryPolicy(getContext());
+    const paused = Boolean(settings?.enabled && policy.paused);
     return Object.freeze({
         ready: integrationReady, enabled: Boolean(settings?.enabled), autoEnabled: Boolean(settings?.autoEnabled),
         busy, paused, stage: activeRun?.stage ?? null,
@@ -128,8 +135,8 @@ function integrationState() {
         capabilities,
         externalRoute: Object.freeze({ registered: Boolean(externalRoute), label: externalRouteDisplay?.label ?? externalRoute?.label ?? '' }),
         message: !integrationReady ? '喵喵大总结正在准备' : busy ? taskLabel(activeRun) || '喵喵大总结正在处理'
-            : !settings?.enabled ? '大总结已关闭' : routeMissing ? '外部线路未就绪：需要蓝图预设的副 API 中心' : paused ? '自动总结已暂停，请查看大总结面板'
-                : settings.autoEnabled ? '自动总结已开启' : '手动总结已就绪 · 自动触发关闭',
+            : !settings?.enabled ? '大总结已关闭' : policy.autoBlock || (paused ? '自动总结已暂停，请查看大总结面板'
+                : settings.autoEnabled ? '自动总结已开启' : '手动总结已就绪 · 自动触发关闭'),
     });
 }
 
@@ -151,6 +158,7 @@ export const integration = Object.freeze({
         }
         externalRoute = route === null ? null : { id: route.id, label: route.label, resolve: route.resolve.bind(route) };
         externalRouteDisplay = null;
+        verifiedSecondaryRoute = null;
         externalRouteFailed = false;
         publishIntegrationState(true);
         syncExternalRouteUi();
@@ -163,13 +171,14 @@ export const integration = Object.freeze({
         if (!integrationReady || (value && integrationState().busy)) return false;
         return await applyEnabledState(value);
     },
-    async runManual({ operation = 'summary', mode = null, template = null, target = null } = {}) {
+    async runManual({ operation = 'summary', mode = null, template = null, target = null, hideAfter } = {}) {
+        if (hideAfter !== undefined && typeof hideAfter !== 'boolean') throw new TypeError('hideAfter 必须是布尔值。');
         if (!['summary', 'compact', 'compress'].includes(operation)) throw new TypeError('operation 必须是 summary、compact 或 compress。');
         if (mode !== null && (!Object.hasOwn(MODE_LABELS, mode) || operation !== 'summary')) throw new TypeError('mode 仅支持普通总结的 incremental 或 merged。');
         if (template !== null && (operation !== 'summary' || typeof template !== 'string' || !template.trim())) throw new TypeError('template 仅用于普通总结，且必须是非空字符串。');
         if (target !== null && (operation !== 'compress' || !Number.isFinite(target) || target < 500)) throw new TypeError('target 仅用于 compress，且至少 500 token。');
         if (!integrationReady || !settings?.enabled || integrationState().busy) return false;
-        return await runLargeSummary({ manual: true, operation, modeOverride: mode, promptOverride: template,
+        return await runLargeSummary({ manual: true, operation, modeOverride: mode, promptOverride: template, hideAfter,
             compressTarget: target === null ? null : Math.floor(target) }) === true;
     },
     mount(container) {
@@ -272,11 +281,13 @@ async function discardSummaryProgress(archiveId, expectedJob) {
     }
 }
 
-async function resumeSummaryJob() {
+async function resumeSummaryJob({ hideAfter } = {}) {
     const job = summaryJob(getContext()?.chatMetadata?.[MODULE_NAME]?.archiveId);
     if (!job || job.invalid) return;
     return await runLargeSummary({ manual: true, operation: job.operation, modeOverride: job.modeOverride,
         promptOverride: typeof job.promptOverride === 'string' ? job.promptOverride : null,
+        hideAfter: hideAfter ?? (job.hideAfter !== false), fromOriginals: Boolean(job.fromOriginals),
+        compressRounds: job.version === 1 && job.operation === 'compress' ? 3 : job.compressRounds ?? null,
         compressTarget: Number.isFinite(job.compressTarget) ? job.compressTarget : null });
 }
 
@@ -911,6 +922,58 @@ function getSecondaryConfig(source = settings, requireModel = true) {
     return { url: url.toString().replace(/\/$/, ''), key, model };
 }
 
+function matchingHostReference(resolved) {
+    const fields = resolved?.fields;
+    if (!externalRoute || resolved?.route !== externalRoute || settings?.apiMode !== 'external'
+        || fields?.chat_completion_source !== 'custom' || !String(fields.secret_id ?? '').trim()
+        || fields.custom_include_headers || fields.reverse_proxy) return null;
+    try {
+        const legacy = getSecondaryConfig();
+        const host = getSecondaryConfig({ secondaryUrl: fields.custom_url, secondaryModel: fields.model });
+        if (legacy.url !== host.url || legacy.model !== host.model) return null;
+        return textDigest(JSON.stringify([host.url, host.model, fields.secret_id]));
+    } catch { return null; }
+}
+
+async function clearVerifiedSecondary() {
+    const verified = verifiedSecondaryRoute;
+    if (!verified || sendLockDepth || archiveEditInProgress || settingsAreDirty() || settings.apiMode !== 'external') return false;
+    archiveEditInProgress = true;
+    lockSending();
+    try {
+        if ([...summaryJobs.values()].some(Boolean) || summaryJobStore.hasPending()) {
+            throw new Error('还有未完成的任务，请处理后再清理旧连接。');
+        }
+        const resolved = await resolveExternalRoute();
+        if (verified !== verifiedSecondaryRoute || matchingHostReference(resolved) !== verified || settingsAreDirty()) {
+            throw new Error('线路或设置已变化，旧副 API 配置仍然保留。');
+        }
+        if (!window.confirm('当前外部线路已用酒馆连接成功生成。清理本插件设置里的旧副 API 地址、密钥和模型列表？这个操作无法撤销。酒馆保存的连接不受影响。')) return false;
+        const previous = { secondaryUrl: settings.secondaryUrl, secondaryKey: settings.secondaryKey,
+            secondaryModel: settings.secondaryModel, secondaryModels: settings.secondaryModels };
+        Object.assign(settings, { secondaryUrl: '', secondaryKey: '', secondaryModel: '', secondaryModels: [] });
+        try {
+            await persistSettingsNow();
+        } catch {
+            Object.assign(settings, previous);
+            saveSettings();
+            throw new Error('酒馆未确认保存，已恢复原来的配置。');
+        }
+        verifiedSecondaryRoute = null;
+        Object.assign(settingsDraft, { secondaryUrl: '', secondaryKey: '', secondaryModel: '', secondaryModels: [] });
+        populateSettingsDraft();
+        notify('success', '已清理旧副 API 配置，继续使用外部线路。');
+        return true;
+    } catch (error) {
+        notify('warning', error.message);
+        return false;
+    } finally {
+        archiveEditInProgress = false;
+        unlockSending();
+        syncExternalRouteUi();
+    }
+}
+
 function secondaryHeaders(config) {
     // ST's custom endpoint merges these after its saved API key. Explicitly
     // override Authorization even for a keyless endpoint; never borrow a key.
@@ -932,7 +995,7 @@ function buildSecondaryRequest(context, original, config) {
         // Only the assembled prompt and host-side message formatting are shared.
         // Omit optional sampling fields so the secondary provider uses its own
         // defaults, including models that reject temperature or penalty fields.
-        max_tokens: SECONDARY_MAX_TOKENS,
+        max_tokens: activeRun?.job?.version === 1 ? DEFAULT_SETTINGS.secondaryMaxTokens : settings.secondaryMaxTokens,
         user_name: original.user_name ?? context.name1, char_name: original.char_name ?? context.name2,
     };
     return payload;
@@ -960,15 +1023,19 @@ async function resolveExternalRoute() {
         for (const key of EXTERNAL_ROUTE_FIELDS) {
             if (Object.hasOwn(resolved, key) && resolved[key] != null) fields[key] = structuredClone(resolved[key]);
         }
-        externalRouteDisplay = { label: typeof resolved.label === 'string' && resolved.label.trim() ? resolved.label : route.label,
+        // Planning metadata only. The provider's own payload must not receive this field.
+        const maxInputTokens = positiveTokenLimit(resolved.max_input_tokens, null);
+        if (resolved.max_input_tokens != null && maxInputTokens === null) throw new Error(EXTERNAL_ROUTE_ERROR);
+        externalRouteDisplay = { maxInputTokens, label: typeof resolved.label === 'string' && resolved.label.trim() ? resolved.label : route.label,
             connection: { chat_completion_source: fields.chat_completion_source, model: fields.model } };
         externalRouteFailed = false;
         syncExternalRouteUi();
         syncActionState();
-        return { route, fields };
+        return { route, fields, maxInputTokens };
     } catch {
         if (route === externalRoute && !signal?.aborted) {
             externalRouteDisplay = null;
+            verifiedSecondaryRoute = null;
             externalRouteFailed = true;
             syncExternalRouteUi();
             syncActionState();
@@ -989,7 +1056,7 @@ function buildExternalRequest(context, original, fields) {
     }
     const payload = {
         type: 'quiet', messages: structuredClone(messages), stream: false, n: 1,
-        max_tokens: SECONDARY_MAX_TOKENS, custom_prompt_post_processing: original.custom_prompt_post_processing ?? 'none',
+        max_tokens: DEFAULT_SETTINGS.secondaryMaxTokens, custom_prompt_post_processing: original.custom_prompt_post_processing ?? 'none',
         user_name: original.user_name ?? context.name1, char_name: original.char_name ?? context.name2,
     };
     for (const key of EXTERNAL_ROUTE_FIELDS) if (Object.hasOwn(fields, key)) payload[key] = fields[key];
@@ -1086,7 +1153,30 @@ function scheduleModelFetch() {
 
 function createSummaryCoverage(context) { return createCoveragePlan(context.chat); }
 
-async function requestMainApiSummary(context, prompt, { sourceOnly = false, resolvedRoute = null } = {}) {
+function summaryByteBound(text) {
+    return typeof TextEncoder === 'function' ? new TextEncoder().encode(text).length : text.length * 3;
+}
+
+// Estimate only the plugin's own tool wrapper, once per task. Reserve its
+// UTF-8 byte length so the random request ID cannot change batch boundaries.
+function shieldInputReserve(context, resolvedRoute) {
+    if (settings.apiMode === 'main' && context.mainApi !== 'openai') return 0;
+    const config = settings.apiMode === 'secondary' ? { model: settings.secondaryModel }
+        : resolvedRoute?.fields ?? context.chatCompletionSettings;
+    if (!config) return 0;
+    const model = settings.apiMode === 'main' ? getChatModel?.(config) : config.model;
+    const input = geminiShieldInputEnabled(settings.geminiShieldInput, model);
+    const output = settings.geminiShieldOutput;
+    if (!input && !output) return 0;
+    const { payload } = applyGeminiShield({
+        model, chat_completion_source: config.chat_completion_source,
+        custom_prompt_post_processing: config.custom_prompt_post_processing, messages: [{ role: 'user', content: 'x' }],
+    }, { input, output, id: '0'.repeat(32) });
+    if (!payload) return 0;
+    return summaryByteBound(summaryPayloadText(payload, true));
+}
+
+async function requestMainApiSummary(context, prompt, { sourceOnly = false, resolvedRoute = null, inputBudget = null } = {}) {
     if (typeof context.generate !== 'function') throw new Error('当前酒馆缺少后台生成接口。');
     const secondary = settings.apiMode === 'secondary' ? getSecondaryConfig() : null;
     const route = settings.apiMode === 'external' ? resolvedRoute ?? await resolveExternalRoute() : null;
@@ -1152,6 +1242,30 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false, reso
     };
     const originalFetch = globalThis.fetch;
     let observing = true;
+    const verifyBudget = async (payload, shielded = false) => {
+        if (!inputBudget) return;
+        const text = summaryPayloadText(payload, shielded);
+        const limit = sourceOnly ? inputBudget.batch : inputBudget.native;
+        if (typeof text !== 'string') throw new Error('无法核对最终总结输入长度，尚未调用模型。');
+        // An unchanged source prompt was already checked by the batcher.
+        // Do not pass newly assembled presets or world info to the user's
+        // text-completion tokenizer, which can be a third-party endpoint.
+        if (sourceOnly && !shielded && text === prompt && task?.job?.version === 2) return;
+        if (text.length * 3 <= limit) return;
+        const bytes = summaryByteBound(text);
+        if (bytes <= limit) return;
+        const tokens = context.mainApi === 'openai'
+            ? await countPromptTokens(context, [{ role: 'user', content: text }], { asyncOnly: true })
+            : bytes;
+        inputBudget.check();
+        if (route && route.route !== externalRoute) throw new Error(EXTERNAL_ROUTE_ERROR);
+        if (!Number.isFinite(tokens) || tokens < 0) throw new Error('无法计算最终总结输入长度，请检查 tokenizer。');
+        if (tokens > limit) {
+            if (!sourceOnly) assertNativeSummarySource(task);
+            request.error = new SummaryInputOverflow(`最终总结输入超过 ${limit.toLocaleString()} token 的预算，尚未发送本次请求。请调整单批上限或精简模板。`);
+            throw request.error;
+        }
+    };
     // Keep native quiet prompt assembly and response handling. Only the owned
     // request streams on the wire; collect it into one quiet response for ST.
     const observeSummaryResponse = async function(input, init) {
@@ -1200,9 +1314,11 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false, reso
                     payload = shield.payload;
                     if (shield.meta.output) streaming = false;
                 }
+                await verifyBudget(payload, Boolean(shield.payload));
                 const signal = requestSignals.signal;
                 if (task) task.stream = { enabled: streaming, text: '', chars: 0, thinking: false, startedAt: Date.now() };
                 syncTaskState();
+                if (!sourceOnly) assertNativeSummarySource(task);
                 response = await originalFetch.call(globalThis, alternate ? '/api/backends/chat-completions/generate' : input, {
                     ...init, ...(alternate ? { method: 'POST', headers: context.getRequestHeaders() } : {}),
                     body: JSON.stringify(payload), signal,
@@ -1255,6 +1371,8 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false, reso
         }
         const requestSignals = matches ? combineRequestSignals([init?.signal, task?.controller?.signal, requestController.signal]) : null;
         try {
+            if (matches) await verifyBudget(JSON.parse(init.body));
+            if (matches && !sourceOnly) assertNativeSummarySource(task);
             response = await originalFetch.call(globalThis, input, requestSignals ? { ...init, signal: requestSignals.signal } : init);
             if (matches && response.ok) {
                 watchdog.touch();
@@ -1306,6 +1424,10 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false, reso
             throw new Error(`${request.failure}；未覆盖总结，也未隐藏消息。${text ? '可在当前聊天查看和导出未完成结果。' : ''}`);
         }
         if (!text) throw new Error(`${external ? '外部线路' : secondary ? '副 API' : '主 API'} 没有返回可保存的总结正文喵（可能只有推理内容）。旧楼层未隐藏。`);
+        if (route) {
+            verifiedSecondaryRoute = matchingHostReference(route);
+            syncExternalRouteUi();
+        }
         rememberIncompleteDraft(archiveInfo.archive.archiveId, text, '正文已生成，尚未确认写入世界书。');
         return text;
     } catch (error) {
@@ -1333,6 +1455,11 @@ function getContext() {
 }
 
 function normalizeBatchBudget(value) {
+    return positiveTokenLimit(value, DEFAULT_SETTINGS.batchInputTokens);
+}
+
+// Preserve the historical lower limit only when interpreting existing v1 settings.
+function legacyInputLimit(value) {
     const tokens = Number(value);
     return Number.isFinite(tokens) && tokens > 0 ? Math.max(4000, Math.floor(tokens)) : DEFAULT_SETTINGS.batchInputTokens;
 }
@@ -1340,7 +1467,7 @@ function normalizeBatchBudget(value) {
 function legacyBatchBudget(settings) {
     if (settings.inputCap === 'safe') return 24000;
     if (settings.inputCap === 'seg60k') return 60000;
-    if (settings.inputCap === 'custom') return normalizeBatchBudget(settings.inputCapTokens);
+    if (settings.inputCap === 'custom') return legacyInputLimit(settings.inputCapTokens);
     return DEFAULT_SETTINGS.batchInputTokens;
 }
 
@@ -1359,6 +1486,7 @@ function getSettings() {
         }
     }
     settings.pendingRetries ??= [];
+    if (typeof settings.hideAfter !== 'boolean') settings.hideAfter = DEFAULT_SETTINGS.hideAfter;
     if (typeof settings.autoEnabled !== 'boolean') settings.autoEnabled = true;
     if (typeof settings.liteChecks !== 'boolean') settings.liteChecks = DEFAULT_SETTINGS.liteChecks;
     if (typeof settings.streamSummary !== 'boolean') settings.streamSummary = true;
@@ -1386,6 +1514,9 @@ function getSettings() {
         if (!settings[key] || typeof settings[key] !== 'object' || Array.isArray(settings[key])) settings[key] = {};
     }
     settings.batchInputTokens = normalizeBatchBudget(settings.batchInputTokens);
+    if (!['auto', 'manual'].includes(settings.batchBudgetMode)) settings.batchBudgetMode = DEFAULT_SETTINGS.batchBudgetMode;
+    settings.secondaryMaxTokens = positiveTokenLimit(settings.secondaryMaxTokens, DEFAULT_SETTINGS.secondaryMaxTokens);
+    settings.compressRounds = normalizeRounds(settings.compressRounds, DEFAULT_SETTINGS.compressRounds);
     settings.compressTarget = Math.max(500, Math.floor(Number(settings.compressTarget) || DEFAULT_SETTINGS.compressTarget));
     for (const style of Object.keys(PROMPT_STYLE_LABELS)) {
         const templates = promptTemplates(settings, style);
@@ -1461,127 +1592,27 @@ async function ensureArchive(context = getContext()) {
     const current = getCharacterAndChat(context);
     if (!current) return null;
     const metadata = context.chatMetadata ?? (context.chatMetadata = {});
-    if (!metadata[MODULE_NAME] || typeof metadata[MODULE_NAME] !== 'object') {
+    if (!metadata[MODULE_NAME] || typeof metadata[MODULE_NAME] !== 'object' || Array.isArray(metadata[MODULE_NAME])) {
         metadata[MODULE_NAME] = {};
     }
     const archive = metadata[MODULE_NAME];
-    let changed = false;
     const integrity = typeof metadata.integrity === 'string' ? metadata.integrity : '';
     const transition = archiveTransition(archive, current, integrity);
     if (transition !== 'same') {
-        const previousId = archive.archiveId;
-        const parentChatId = archive.chatId;
-        archive.archiveId = randomId();
-        if (archive.archiveId === previousId) archive.archiveId += `-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-        delete archive.branch;
-        delete archive.pendingContinuation;
-        delete archive.memoryBackup;
-        delete archive.memoryLost;
-        if (transition === 'branch') archive.branch = {
-            parentArchiveId: previousId, parentChatId, point: context.chat.length - 1, pending: true, needsRebuild: false,
-        };
-        archive.lastSummarizedThrough = -1;
-        archive.sourceEnd = null;
-        delete archive.sourceDigest;
-        delete archive.sourceChanged;
-        delete archive.sourceChangeAcknowledgement;
-        delete archive.coverageBlocked;
+        let id = randomId();
+        if (id === archive.archiveId) id += `-${Date.now()}-${Math.random().toString(36).slice(2)}`;
         if (transition === 'branch') rememberSummaryHides(context, archive, null);
-        else delete archive.summaryHidden;
-        archive.round = 0;
-        archive.autoTriggerArmed = true;
-        archive.summaryStillOverThreshold = false;
-        delete archive.pendingSummarySave;
-        changed = true;
+        resetArchive(archive, id, transition === 'branch' ? context.chat.length - 1 : null);
     }
-    if (archive.chatIntegrity !== integrity || archive.chatId !== current.chatId) changed = true;
-    archive.chatIntegrity = integrity;
-    // 1.8.2: a renamed book no longer wipes the cursor. readCurrentMemory looks
-    // for this chat in the new book: found → it takes over; missing → the memory
-    // counts as lost and the user picks a recovery. Renaming back reconnects.
-    if (archive.worldBookName && archive.worldBookName !== settings.worldBookName) {
-        if (archive.round > 0 && !archive.memoryLost) archive.bookMovedFrom ??= archive.worldBookName;
-        changed = true;
-    }
-    if (!Number.isInteger(archive.lastSummarizedThrough)) {
-        archive.lastSummarizedThrough = -1;
-        changed = true;
-    }
-    if (!Number.isInteger(archive.round)) {
-        archive.round = 0;
-        changed = true;
-    }
-    if (typeof archive.autoTriggerArmed !== 'boolean') {
-        archive.autoTriggerArmed = true;
-        changed = true;
-    }
-    archive.worldBookName = settings.worldBookName;
-    archive.cardKey = current.cardKey;
-    archive.characterName = current.characterName;
-    archive.chatId = current.chatId;
-    archive.chatName = current.chatName;
-    if (changed) {
-        await context.saveMetadata?.();
-    }
+    const changed = bindArchiveIdentity(archive, current, integrity, settings.worldBookName);
+    if (changed || transition !== 'same') await context.saveMetadata?.();
     return { ...current, archive };
-}
-
-function isOwnedEntry(entry) {
-    return entry?.extensions?.[ENTRY_MARKER]?.owner === MODULE_NAME;
-}
-
-function listOwnedEntries(data) {
-    if (!data?.entries) return [];
-    return Object.values(data.entries).filter(isOwnedEntry);
-}
-
-function entryMetadata(entry) {
-    return entry?.extensions?.[ENTRY_MARKER] ?? null;
-}
-
-// Other world-book editors (酒馆助手-based managers, mobile lorebook tools)
-// rebuild every entry from a fixed field list when they save. That drops
-// `extensions`, and with it this plugin's marker on every entry of the book:
-// the comment, uid and text survive, but the plugin no longer recognises any
-// of them. Keep a light copy of each marker in the extension settings, put it
-// back whenever the book is read, and let a chat adopt an unmarked entry that
-// is named after it.
-const ENTRY_COMMENT_PREFIX = '喵喵大总结 · ';
-const INDEX_META_KEYS = ['owner', 'version', 'storageVersion', 'archiveId', 'cardKey', 'characterName', 'chatId', 'chatName',
-    'chatIntegrity', 'round', 'coveredFrom', 'coveredTo', 'createdAt', 'updatedAt', 'mode', 'sourceEnd', 'sourceDigest',
-    'parentArchiveId', 'branchPoint'];
-// Book data → uids whose marker was put back in memory and still has to be written.
-const repairedBooks = new WeakMap();
-
-function summaryComment(characterName, chatName) {
-    return `${ENTRY_COMMENT_PREFIX}${characterName} · ${chatName}`.slice(0, 100);
-}
-
-function isStrippedSummary(entry) {
-    return Boolean(entry && !isOwnedEntry(entry) && String(entry.comment ?? '').startsWith(ENTRY_COMMENT_PREFIX));
-}
-
-function restoreMarker(book, entry, meta) {
-    const extensions = entry.extensions && typeof entry.extensions === 'object' && !Array.isArray(entry.extensions) ? entry.extensions : {};
-    entry.extensions = { ...extensions, [ENTRY_MARKER]: meta };
-    if (!repairedBooks.has(book)) repairedBooks.set(book, new Set());
-    repairedBooks.get(book).add(String(entry.uid));
 }
 
 function rememberEntryIndex(name, book) {
     if (!settings || !name || !book?.entries) return;
     const previous = settings.entryIndex?.[name] ?? {};
-    const next = {};
-    for (const entry of Object.values(book.entries)) {
-        const meta = entryMetadata(entry);
-        if (isOwnedEntry(entry) && meta.archiveId && !meta.orphan) {
-            next[entry.uid] = { comment: String(entry.comment ?? ''),
-                meta: Object.fromEntries(INDEX_META_KEYS.filter(key => meta[key] !== undefined).map(key => [key, meta[key]])) };
-        } else if (isStrippedSummary(entry) && previous[entry.uid]) {
-            // Not matched this time (renamed by hand?): keep it for a later read.
-            next[entry.uid] = previous[entry.uid];
-        }
-    }
+    const next = buildEntryIndex(book, previous);
     if (JSON.stringify(previous) === JSON.stringify(next)) return;
     settings.entryIndex ??= {};
     if (Object.keys(next).length) settings.entryIndex[name] = next;
@@ -1591,111 +1622,22 @@ function rememberEntryIndex(name, book) {
 
 function repairStrippedEntries(name, book) {
     if (!settings || !book?.entries) return book;
-    const index = settings.entryIndex?.[name];
-    const stripped = Object.values(book.entries).filter(isStrippedSummary);
-    if (index && stripped.length) {
-        const claimed = new Set(listOwnedEntries(book).map(entry => entryMetadata(entry).archiveId));
-        for (const entry of stripped) {
-            let saved = index[entry.uid]?.comment === entry.comment ? index[entry.uid] : null;
-            if (!saved) {
-                const byComment = Object.values(index).filter(item => item.comment === entry.comment);
-                saved = byComment.length === 1 ? byComment[0] : null;
-            }
-            if (!saved?.meta?.archiveId || claimed.has(saved.meta.archiveId)) continue;
-            claimed.add(saved.meta.archiveId);
-            restoreMarker(book, entry, { ...saved.meta, owner: MODULE_NAME });
-        }
-    }
+    repairEntryMarkers(book, settings.entryIndex?.[name]);
     rememberEntryIndex(name, book);
     return book;
 }
 
-// For a chat whose entry lost its marker before the index existed: take the
-// unmarked entry named after this chat (or holding its backed-up text) and
-// rebuild the marker from what the chat file remembers.
-function adoptChatEntry(book, info, archive) {
-    if (!book?.entries || !archive?.archiveId || !info?.characterName || !info.chatName) return null;
-    if (listOwnedEntries(book).some(entry => entryMetadata(entry)?.archiveId === archive.archiveId)) return null;
-    const stripped = Object.values(book.entries).filter(entry => isStrippedSummary(entry) && String(entry.content ?? '').trim());
-    const backup = archive.memoryBackup?.archiveId === archive.archiveId ? archive.memoryBackup : null;
-    const comment = summaryComment(info.characterName, info.chatName);
-    let matches = stripped.filter(entry => entry.comment === comment);
-    if (matches.length !== 1 && backup) matches = stripped.filter(entry => String(entry.content).trim() === backup.content);
-    if (matches.length !== 1) return null;
-    const [entry] = matches;
-    const known = archive.round > 0 ? archive : null;
-    const hidden = (archive.summaryHidden?.changes ?? []).map(change => change.index).filter(Number.isInteger);
-    const now = new Date().toISOString();
-    restoreMarker(book, entry, {
-        owner: MODULE_NAME, version: 1, storageVersion: 3, archiveId: archive.archiveId,
-        cardKey: info.cardKey, characterName: info.characterName, chatId: info.chatId, chatName: info.chatName,
-        chatIntegrity: archive.chatIntegrity,
-        round: known?.round ?? backup?.round ?? 1,
-        coveredFrom: backup?.coveredFrom ?? 0,
-        coveredTo: known ? known.lastSummarizedThrough : backup?.coveredTo ?? (hidden.length ? Math.max(...hidden) : -1),
-        sourceEnd: (known ?? backup)?.sourceEnd ?? null, sourceDigest: (known ?? backup)?.sourceDigest ?? null,
-        mode: backup?.mode ?? 'incremental', createdAt: backup?.createdAt ?? now, updatedAt: now, recoveredAt: now,
-    });
-    return entry;
-}
-
 // Write the restored markers back once, so the book is whole again for ST and
 // for the next read. Only called when a chat opens, never per send.
-async function persistRepairedBook(context, book) {
-    const uids = [...(repairedBooks.get(book) ?? [])];
-    if (!uids.length) return book;
+async function persistRepairedBook(context, book, uids) {
     const saved = await saveVerifiedBook(context, settings.worldBookName, book,
         result => uids.every(uid => isOwnedEntry(result?.entries?.[uid])));
     rememberEntryIndex(settings.worldBookName, saved);
     return saved;
 }
 
-// Unmarked summaries no chat has adopted yet still show in the records, read-only.
 function markOrphanEntries(book) {
-    const characters = getContext()?.characters ?? [];
-    for (const entry of Object.values(book?.entries ?? {})) {
-        if (!isStrippedSummary(entry)) continue;
-        const [characterName = '未命名角色', ...rest] = String(entry.comment).slice(ENTRY_COMMENT_PREFIX.length).split(' · ');
-        const owners = characters.filter(character => String(character?.name ?? '') === characterName);
-        const cardKey = owners.length === 1 ? String(owners[0].avatar ?? characterName) : `name:${characterName}`;
-        entry.extensions = { ...(entry.extensions && typeof entry.extensions === 'object' ? entry.extensions : {}),
-            [ENTRY_MARKER]: { owner: MODULE_NAME, orphan: true, archiveId: `orphan:${entry.uid}`, cardKey, characterName,
-                chatName: rest.join(' · ') || '未知聊天', round: 1 } };
-    }
-    return book;
-}
-
-const worldBookRecordCache = new WeakMap();
-
-function archiveRecords(entry) {
-    const meta = entryMetadata(entry);
-    if (Array.isArray(meta?.records)) {
-        // A saved world-book edit replaces the entire injected memory. Keep the
-        // original generation history, and persist the edit with the next write.
-        const records = meta.records;
-        const cached = worldBookRecordCache.get(entry);
-        if (cached?.stored === records && cached.content === entry.content && cached.round === meta.round) return cached.effective;
-        const content = String(entry.content ?? '').trim();
-        const effective = combineRecords(records) === content ? records : [...records, {
-            round: records.reduce((max, record) => Math.max(max, record.round ?? 0), meta.round ?? 0) + 1,
-            mode: 'merged', operation: 'manual-edit', content,
-            coveredFrom: meta.coveredFrom, coveredTo: meta.coveredTo,
-            sourceEnd: meta.sourceEnd, sourceDigest: meta.sourceDigest,
-        }];
-        worldBookRecordCache.set(entry, { stored: records, content: entry.content, round: meta.round, effective });
-        return effective;
-    }
-    return [{
-        round: meta?.round ?? 1, mode: meta?.mode ?? 'incremental',
-        content: String(entry.content ?? ''), createdAt: meta?.createdAt,
-        coveredFrom: meta?.coveredFrom ?? 0, coveredTo: meta?.coveredTo ?? -1,
-        sourceEnd: meta?.sourceEnd, sourceDigest: meta?.sourceDigest,
-    }];
-}
-
-function hasWorldBookEdit(entry) {
-    const records = entryMetadata(entry)?.records;
-    return Array.isArray(records) && archiveRecords(entry) !== records;
+    return labelOrphanEntries(book, getContext()?.characters ?? []);
 }
 
 function knownSummaryHides(chat, archive, operation) {
@@ -1763,20 +1705,6 @@ function mountWorldBookOption(option) {
     option.parentElement.dispatchEvent(new Event('change', { bubbles: true }));
 }
 
-// ST backs up chats but not world books, so the chat keeps a copy of its
-// current memory. A deleted book can then be rebuilt without the model.
-function backupMemory(archive, entry) {
-    const meta = entryMetadata(entry);
-    const content = String(entry?.content ?? '').trim();
-    if (!content || !archive?.archiveId || meta?.archiveId !== archive.archiveId) return false;
-    const backup = { archiveId: meta.archiveId, content, round: meta.round ?? 1, mode: meta.mode ?? 'incremental',
-        coveredFrom: meta.coveredFrom ?? 0, coveredTo: meta.coveredTo ?? -1,
-        sourceEnd: meta.sourceEnd ?? null, sourceDigest: meta.sourceDigest ?? null, createdAt: meta.createdAt ?? null };
-    if (JSON.stringify(backup) === JSON.stringify(archive.memoryBackup)) return false;
-    archive.memoryBackup = backup;
-    return true;
-}
-
 // The whole book is gone. Keep the record of what the summary hid, reset the
 // cursor so later summaries cannot skip the lost floors, and wait for a choice.
 function markMemoryLost(context, archive) {
@@ -1834,11 +1762,8 @@ async function restoreMemoryBackup() {
         }
         let uid = 0;
         while (Object.hasOwn(data.entries, uid)) uid += 1;
-        const { archiveId, content, ...range } = backup;
-        const record = { ...range, content, id: `${randomId()}-backup`, operation: 'backup-restore' };
-        const meta = { owner: MODULE_NAME, version: 1, storageVersion: 3, archiveId, cardKey: archiveInfo.cardKey,
-            characterName: archiveInfo.characterName, chatId: archiveInfo.chatId, chatName: archiveInfo.chatName,
-            chatIntegrity: archiveInfo.archive.chatIntegrity, ...range, updatedAt: new Date().toISOString(), records: [record] };
+        const { archiveId, content } = backup;
+        const meta = backupMetadata(archiveInfo, backup, `${randomId()}-backup`, new Date().toISOString());
         data.entries[uid] = buildSummaryEntry(uid, content, meta);
         const saved = await saveVerifiedBook(context, settings.worldBookName, data,
             book => book?.entries?.[uid]?.content === content && entryMetadata(book.entries[uid])?.archiveId === archiveId);
@@ -1953,29 +1878,6 @@ function buildSummaryEntry(uid, content, meta, existingEntry) {
     };
 }
 
-function consolidateArchive(data, archiveId, candidates = listOwnedEntries(data)) {
-    const entries = candidates
-        .filter(entry => entryMetadata(entry)?.archiveId === archiveId)
-        .sort((a, b) => (entryMetadata(a)?.round ?? 0) - (entryMetadata(b)?.round ?? 0));
-    if (!entries.length) return { entry: null, changed: false };
-    const entry = entries[0];
-    if (entries.length === 1 && entryMetadata(entry)?.storageVersion >= 2) return { entry, changed: false };
-    const records = entries.flatMap(archiveRecords).sort((a, b) => a.round - b.round);
-    const first = entryMetadata(entry);
-    const last = entryMetadata(entries.at(-1));
-    entry.content = combineRecords(records);
-    entry.extensions[ENTRY_MARKER] = {
-        ...first, ...last, storageVersion: 2, records,
-        coveredFrom: records[0]?.coveredFrom ?? 0,
-        createdAt: first.createdAt, updatedAt: last.updatedAt ?? last.createdAt,
-        mode: records.at(-1)?.mode ?? 'incremental',
-    };
-    entry.comment = summaryComment(last.characterName, last.chatName);
-    // All earlier AI replies remain in records, within the original entry.
-    for (const old of entries.slice(1)) delete data.entries[old.uid];
-    return { entry, changed: true };
-}
-
 function queueArchiveRetry(archiveId) {
     if (!archiveId) return;
     settings.pendingRetries ??= [];
@@ -2051,36 +1953,18 @@ async function readWorldBookData(context, name) {
 async function initializeBranchArchive(context, archiveInfo, data) {
     const branch = archiveInfo?.archive.branch;
     if (!branch?.pending || !data || !isSameArchive(getContext(), archiveInfo, context.characterId)) return;
-    const parent = listOwnedEntries(data).find(entry => entryMetadata(entry)?.archiveId === branch.parentArchiveId
-        && entryMetadata(entry)?.cardKey === archiveInfo.cardKey);
-    const existingChild = listOwnedEntries(data).find(entry => entryMetadata(entry)?.archiveId === archiveInfo.archive.archiveId);
-    const records = existingChild ? archiveRecords(existingChild) : parent ? branchRecords(archiveRecords(parent), context.chat) : [];
-    const last = activeRecords(records).at(-1);
-    const content = combineRecords(records);
-    if (content && !existingChild) {
-        let uid = 0;
-        while (Object.hasOwn(data.entries, uid)) uid += 1;
-        const metadata = { ...structuredClone(entryMetadata(parent)), archiveId: archiveInfo.archive.archiveId,
-            chatId: archiveInfo.chatId, chatName: archiveInfo.chatName, chatIntegrity: archiveInfo.archive.chatIntegrity,
-            storageVersion: 3, parentArchiveId: branch.parentArchiveId, branchPoint: branch.point,
-            records, round: last.round, coveredTo: last.coveredTo, sourceEnd: last.sourceEnd, sourceDigest: last.sourceDigest };
-        delete metadata.lastOperation;
-        data.entries[uid] = { ...structuredClone(parent), uid, content, constant: false, disable: true,
-            comment: `喵喵大总结 · ${archiveInfo.characterName} · ${archiveInfo.chatName}`.slice(0, 100),
-            extensions: { ...parent.extensions, [ENTRY_MARKER]: metadata } };
-        await saveVerifiedBook(context, settings.worldBookName, data, saved =>
-            saved.entries[uid]?.content === content && entryMetadata(saved.entries[uid])?.archiveId === metadata.archiveId,
-            { signal: activeRun?.controller?.signal });
+    const { entry, cursor, needsRebuild } = planBranchInheritance(archiveInfo, data, context.chat);
+    if (entry) {
+        data.entries[entry.uid] = entry;
+        await saveVerifiedBook(context, settings.worldBookName, data, saved => {
+            const confirmed = saved.entries[entry.uid];
+            return confirmed?.content === entry.content && entryMetadata(confirmed)?.archiveId === archiveInfo.archive.archiveId;
+        }, { signal: activeRun?.controller?.signal });
     }
     if (!isSameArchive(getContext(), archiveInfo, context.characterId)) return;
-    // Legacy records lack sourceEnd; coveredTo was only a hide boundary and is
-    // never evidence that a summary is safe to inherit before a branch point.
-    const parentLast = parent && activeRecords(archiveRecords(parent)).at(-1);
-    branch.needsRebuild = Boolean(parentLast && parentLast.round !== last?.round && hasHiddenGap(context.chat, last?.sourceEnd));
+    Object.assign(archiveInfo.archive, cursor);
+    branch.needsRebuild = needsRebuild;
     branch.pending = false;
-    archiveInfo.archive.lastSummarizedThrough = last?.coveredTo ?? -1;
-    archiveInfo.archive.sourceEnd = last?.sourceEnd ?? null;
-    archiveInfo.archive.round = last?.round ?? 0;
     try { await context.saveMetadata?.(); }
     catch (error) { branch.pending = true; throw error; }
 }
@@ -2295,7 +2179,7 @@ async function prepareArchiveEntries(archiveId, { reconcileCursor = false, bookD
         for (const key of ['chatId', 'chatName', 'characterName']) {
             if (meta[key] !== identity[key]) { meta[key] = identity[key]; changed = true; }
         }
-        const title = `喵喵大总结 · ${identity.characterName} · ${identity.chatName}`.slice(0, 100);
+        const title = summaryComment(identity.characterName, identity.chatName);
         if (latest.comment !== title) { latest.comment = title; changed = true; }
     }
     for (const entry of owned) {
@@ -2337,40 +2221,14 @@ async function prepareArchiveEntries(archiveId, { reconcileCursor = false, bookD
     return true;
 }
 
-// Older versions marked every truncated copy as blocked, even if all
-// remaining messages were already visible. Retire that flag on open too.
-function releaseVisibleBranch(archive, chat) {
-    if (!archive?.branch?.needsRebuild || archive.branch.pending || !chat || hasHiddenGap(chat, archive.sourceEnd)) return false;
-    archive.branch.needsRebuild = false;
-    return true;
-}
-
 function reconcileArchiveMetadata(archive, entry, { reviewSource = true } = {}) {
-    const before = JSON.stringify(archive);
-    delete archive.pendingSummarySave;
     const meta = entryMetadata(entry);
     if (meta?.lastOperation?.jobId && summaryJob(archive.archiveId)?.id === meta.lastOperation.jobId) {
         clearSummaryJob(archive.archiveId, { committed: true });
     }
-    const sameSource = archive.sourceEnd === (meta?.sourceEnd ?? null) && archive.sourceDigest === (meta?.sourceDigest ?? null);
-    Object.assign(archive, { lastSummarizedThrough: meta?.coveredTo ?? -1,
-        round: meta?.round ?? 0, sourceEnd: meta?.sourceEnd ?? null, sourceDigest: meta?.sourceDigest ?? null });
-    if (reviewSource) updateSourceReview(archive, getContext()?.chat ?? []);
-    else if (!archive.sourceDigest || !sameSource) {
-        delete archive.sourceChanged;
-        delete archive.sourceChangeAcknowledgement;
-    }
-    const operation = meta?.lastOperation;
-    if (operation?.phase === 'undone') {
-        archive.undoAtLength = operation.undoAtLength;
-        archive.autoTriggerArmed = false;
-        if (archive.branch && archive.branch.dismissedUndo !== operation.id) archive.branch.needsRebuild = operation.previous.branchNeedsRebuild;
-    } else if (operation) {
-        delete archive.undoAtLength;
-        if (operation.operation === 'rebuild' && archive.branch) archive.branch.needsRebuild = false;
-    }
-    releaseVisibleBranch(archive, getContext()?.chat);
-    return JSON.stringify(archive) !== before;
+    const chat = getContext()?.chat;
+    const changed = applyArchiveSnapshot(archive, meta, chat, { reviewSource });
+    return (reviewSource && updateSourceReview(archive, chat ?? [])) || changed;
 }
 
 function reconcileDeletedMemory(archive, entry) {
@@ -2385,19 +2243,22 @@ function reconcileDeletedMemory(archive, entry) {
     }
 }
 
+function currentSummaryPolicy(context, { scope, entry = currentSummaryEntry, prompt = settings?.prompt } = {}) {
+    const archive = context?.chatMetadata?.[MODULE_NAME];
+    const current = getCharacterAndChat(context);
+    const same = current && current.cardKey === archive?.cardKey && current.chatId === archive?.chatId;
+    const job = same ? summaryJob(archive.archiveId) : null;
+    const meta = entryMetadata(entry);
+    const matches = same && meta?.archiveId === archive.archiveId;
+    return summaryPolicy({ settings, archive, job, scope, hasChat: Boolean(current), chatLength: context?.chat?.length ?? 0,
+        hasMemory: Boolean(matches && entry?.content?.trim()), journal: matches && !hasWorldBookEdit(entry) ? meta?.lastOperation : null,
+        hasPrompt: Boolean(prompt?.trim()), saveOnly: isSaveOnlyJob(job),
+        routeMissing: settings?.apiMode === 'external' && !externalRoute, routeFailed: settings?.apiMode === 'external' && externalRouteFailed });
+}
+
 function canSummarize(context = getContext(), automatic = false) {
-    const meta = entryMetadata(currentSummaryEntry);
-    const pendingHide = !hasWorldBookEdit(currentSummaryEntry) && meta?.archiveId === context?.chatMetadata?.[MODULE_NAME]?.archiveId
-        && (meta?.lastOperation?.phase === 'saved' || meta?.lastOperation?.combinedRestorePending) && !meta.lastOperation.messagesRestored;
-    return Boolean(settings?.enabled && (!automatic || settings.autoEnabled !== false)
-        && getCharacterAndChat(context) && !context.chatMetadata?.[MODULE_NAME]?.pendingContinuation
-        && !context.chatMetadata?.[MODULE_NAME]?.memoryLost && !context.chatMetadata?.[MODULE_NAME]?.bookMovedFrom && settings.prompt?.trim()
-        && (!automatic || (!pendingHide && !context.chatMetadata?.[MODULE_NAME]?.branch?.needsRebuild
-            && !summaryJob(context.chatMetadata?.[MODULE_NAME]?.archiveId)
-            && !context.chatMetadata?.[MODULE_NAME]?.sourceChanged
-            && !context.chatMetadata?.[MODULE_NAME]?.coverageBlocked
-            && !context.chatMetadata?.[MODULE_NAME]?.pendingSummarySave
-            && !(context.chat.length <= context.chatMetadata?.[MODULE_NAME]?.undoAtLength))));
+    const policy = currentSummaryPolicy(context);
+    return automatic ? policy.canCheck : !policy.manualBlock;
 }
 
 function sourceTaskPrompt(task, template, source) {
@@ -2604,7 +2465,9 @@ async function restoreOrphanedMessages() {
 }
 
 async function recoverLatestSummary(action) {
-    if (!['retry', 'restore', 'undo', 'undo-restore'].includes(action) || !settings.enabled || sendLockDepth || archiveEditInProgress) return;
+    const extending = action === 'hide-covered';
+    const keepVisible = action === 'keep-visible';
+    if ((!extending && !keepVisible && !['retry', 'restore', 'undo', 'undo-restore'].includes(action)) || !settings.enabled || sendLockDepth || archiveEditInProgress) return;
     const combined = action === 'undo-restore';
     const context = getContext();
     const archiveInfo = await ensureArchive(context);
@@ -2620,8 +2483,8 @@ async function recoverLatestSummary(action) {
     try {
         if (!await waitForCurrentGeneration(context, archiveInfo.chatId)) throw new Error('当前生成尚未结束，请稍后再试。');
         const data = await readWorldBookData(context, settings.worldBookName);
-        const entry = listOwnedEntries(data).find(item => entryMetadata(item)?.archiveId === archiveInfo.archive.archiveId);
-        const journal = entryMetadata(entry)?.lastOperation;
+        let entry = listOwnedEntries(data).find(item => entryMetadata(item)?.archiveId === archiveInfo.archive.archiveId);
+        let journal = entryMetadata(entry)?.lastOperation;
         if (!journal) throw new Error('这条旧记录没有恢复信息；新版本生成的总结支持恢复。');
         if (textDigest(String(entry.content ?? '')) !== journal.resultDigest) {
             currentSummaryEntry = entry;
@@ -2634,6 +2497,33 @@ async function recoverLatestSummary(action) {
                 throw new Error('聊天内容或手动隐藏状态已变化，请手动调整楼层；本次未覆盖你的操作。');
             }
         };
+        if (extending || keepVisible) {
+            const archive = archiveInfo.archive;
+            const policy = currentSummaryPolicy(context, { entry });
+            if (policy.unavailable || policy.review || summaryJob(archive.archiveId)) {
+                throw new Error(policy.unavailable || policy.review?.reason || '请先处理未完成的任务。');
+            }
+            check();
+            if (keepVisible && !policy.pendingHide) throw new Error('没有待处理的隐藏操作。');
+            if (extending) {
+                const revision = entryRevision(entry, ENTRY_MARKER);
+                const candidates = target => coveredCandidates(context.chat, summaryScope(context.chat, settings.keepRecent).coveredTo,
+                    archive, entryMetadata(target));
+                const indices = candidates(entry);
+                if (!indices.length) throw new Error('没有可以安全隐藏的已总结原文。');
+                if (!window.confirm(`隐藏第 ${indices[0]}–${indices.at(-1)} 层内已总结的 ${indices.length} 条原文？已隐藏的消息和未总结的原文保持原样。本次不调用模型。`)) return;
+                entry = await updateSavedOperation(context, archiveInfo, journal.id, target => {
+                    check();
+                    if (entryRevision(target, ENTRY_MARKER) !== revision || JSON.stringify(candidates(target)) !== JSON.stringify(indices)) {
+                        throw new Error('原文范围或总结已变化，请重新核对。');
+                    }
+                    stageCoveredHide(entryMetadata(target), context.chat, indices);
+                });
+                journal = entryMetadata(entry).lastOperation;
+                check();
+                action = 'retry';
+            }
+        }
         if (combined) {
             if (journal.phase === 'undone' && !journal.combinedRestorePending) throw new Error('本次整理已经撤销，可按需单独恢复原文。');
             if (journal.changes.length && !journal.messagesRestored) check();
@@ -2672,31 +2562,38 @@ async function recoverLatestSummary(action) {
             refreshSourceValidity();
             setStatus('已撤销最近一次总结，历史正文保留。需要原文时可恢复本轮隐藏的消息。');
         }
-        if (action === 'retry' || action === 'restore' || (combined && journal.changes.length && !journal.messagesRestored)) {
+        if (action === 'retry' || keepVisible || action === 'restore' || (combined && journal.changes.length && !journal.messagesRestored)) {
             if (combined) undoCommitted = true;
             if (action === 'retry' && (journal.phase !== 'saved' || journal.hideEnd < 0)) throw new Error('没有待重试的隐藏操作。');
             if (action === 'restore' && journal.messagesRestored) throw new Error('本轮隐藏的消息已恢复。');
             check();
             const hidden = action === 'retry';
-            if (hidden) { await verifySummaryInjection(context, entry); check(); updateTaskStage('restoring'); }
-            await applyRecordedVisibility(context, journal.changes, hidden, check);
-            if (hidden) {
-                rememberSummaryHides(context, archiveInfo.archive, journal);
-                reconcileArchiveMetadata(archiveInfo.archive, entry);
+            if (hidden) { await verifySummaryInjection(context, entry); check(); updateTaskStage('hiding'); }
+            const changes = (keepVisible || hidden) && journal.extension ? journal.changes.slice(journal.extension.priorCount) : journal.changes;
+            await applyRecordedVisibility(context, changes, hidden, check);
+            check();
+            const updated = await updateSavedOperation(context, archiveInfo, journal.id, target => {
+                check();
+                const operation = entryMetadata(target).lastOperation;
+                if (hidden || keepVisible) {
+                    if (operation.phase !== 'saved' || JSON.stringify(operation) !== JSON.stringify(journal)) {
+                        throw new Error('隐藏记录已变化，请重新核对。');
+                    }
+                    finishVisibility(entryMetadata(target), context.chat, keepVisible);
+                } else {
+                    operation.messagesRestored = true;
+                    delete operation.combinedRestorePending;
+                }
+            });
+            if (hidden || keepVisible) {
+                check();
+                rememberSummaryHides(context, archiveInfo.archive, entryMetadata(updated).lastOperation);
+                reconcileArchiveMetadata(archiveInfo.archive, updated);
+                backupMemory(archiveInfo.archive, updated);
                 archiveInfo.archive.autoTriggerArmed = false;
                 await context.saveMetadata?.();
-                check();
             }
-            await updateSavedOperation(context, archiveInfo, journal.id, target => {
-                const operation = entryMetadata(target).lastOperation;
-                if (hidden) {
-                    operation.phase = 'complete';
-                    operation.result = { newHidden: journal.changes.length, keptVisible: context.chat.filter(message => message && !message.is_system).length };
-                    delete operation.messagesRestored;
-                }
-                else { operation.messagesRestored = true; delete operation.combinedRestorePending; }
-            });
-            setStatus(hidden ? '已完成隐藏，没有重新调用模型。' : '已恢复本轮实际隐藏的消息；原先隐藏的消息保持原样。');
+            setStatus(keepVisible ? '总结已保留，本次待隐藏的原文保持可见。' : hidden ? '已完成隐藏，没有重新调用模型。' : '已恢复本轮实际隐藏的消息；原先隐藏的消息保持原样。');
         }
         if (combined) setStatus('本次整理已撤销，需恢复的原文已恢复；此前隐藏的消息与本次总结历史均保留。');
         updateTaskStage('complete');
@@ -2724,17 +2621,8 @@ async function recoverLatestSummary(action) {
     }
 }
 
-function archiveScope(chat, archive, { manual = false, job, pendingHideEnd = -1 } = {}) {
-    const resuming = Number.isInteger(job?.hideEnd);
-    // Reducing keepRecent alone must not re-send a short chat already saved in full.
-    const alreadySaved = archive?.lastSummarizedThrough === -1 && archive.sourceEnd >= 0
-        && archive.sourceEnd === chat.length - 1 && archive.sourceDigest && !archive.sourceChanged;
-    return summaryScope(chat, settings.keepRecent, resuming || alreadySaved ? Number.MAX_SAFE_INTEGER : archive?.lastSummarizedThrough ?? -1,
-        resuming ? job.hideEnd : pendingHideEnd, manual && !resuming ? archive?.sourceEnd ?? -1 : null);
-}
-
 function eligibleUncoveredRange(context, archiveInfo, manual) {
-    return archiveScope(context.chat, archiveInfo.archive, { manual }).range;
+    return planSummaryScope(context.chat, settings.keepRecent, archiveInfo.archive, { manual }).range;
 }
 
 function captureMessageRange(chat, endIndex) {
@@ -2764,6 +2652,18 @@ function messageRangeMatches(chat, snapshot) {
     return true;
 }
 
+// Full-context requests read live host messages. Reject any change while
+// the host assembles its prompt, including a swipe that was later reversed.
+function assertNativeSummarySource(task) {
+    if (!task?.sourceSnapshot) return;
+    const live = getContext();
+    if (activeRun !== task || live?.chatMetadata?.[MODULE_NAME]?.archiveId !== task.archiveId
+        || task.sourceEdited || live.chat.length !== task.sourceSnapshot.length
+        || !messageRangeMatches(live.chat, task.sourceSnapshot)) {
+        throw new Error('组装请求时聊天原文已改变，本次未发送。请重新核对后再总结。');
+    }
+}
+
 async function waitForCurrentGeneration(context, expectedChatId) {
     const native = await nativeScript();
     const deadline = Date.now() + 30000;
@@ -2778,6 +2678,7 @@ async function waitForCurrentGeneration(context, expectedChatId) {
     return false;
 }
 
+// Version 1 tasks must reproduce their former batch boundaries on all routes.
 function summaryInputBudget(hostBudget, legacyContextJob = false) {
     const ceiling = Number.isFinite(hostBudget) && hostBudget > 0 ? Math.floor(hostBudget * 0.7) : null;
     if (legacyContextJob) return ceiling ?? 60000;
@@ -2799,33 +2700,38 @@ function compressTask(target, extra = '') {
     return `压缩已有总结，不加入新剧情；目标：全文不超过 ${target} token（约 ${Math.floor(target * 0.8)} 字）${extra ? `。${extra}` : ''}`;
 }
 
-async function generateResumableSummary(context, { archiveId, sourceChat, sourceEnd, sourceDigest, beforeEntry,
-    beforeRevision, operation, mode, modeOverride, prompt, template, combineNewSegments, checkpoint, keepRecent, hideEnd, compressTarget = null, promptOverride = null }) {
-    const resolvedRoute = settings.apiMode === 'external' ? await resolveExternalRoute() : null;
-    assertSummaryActive();
+async function generateResumableSummary(context, { archiveId, sourceChat, sourceEnd, sourceDigest, sourceSnapshot, beforeEntry,
+    beforeRevision, operation, mode, modeOverride, prompt, template, combineNewSegments, checkpoint, keepRecent, hideEnd,
+    hideAfter = true, compressTarget = null, compressRounds = null, promptOverride = null }) {
+    compressRounds = operation === 'compress' ? normalizeRounds(compressRounds, settings.compressRounds) : null;
     let job = summaryJob(archiveId);
-    const legacyJob = job && job.batchInputTokens === undefined;
+    const inputs = job?.version === 1 ? null : verifySummaryInputs(job, sourceSnapshot, settings.worldBookName, beforeRevision);
+    const saveOnly = isSaveOnlyJob(job);
+    const resolvedRoute = !saveOnly && settings.apiMode === 'external' ? await resolveExternalRoute() : null;
+    assertSummaryActive();
+    if (activeRun.sourceEdited || !messageRangeMatches(getContext().chat, sourceSnapshot)) {
+        throw new Error('准备任务时聊天原文已改变，本次未发送。请重新核对后再总结。');
+    }
+    const legacyJob = job?.version === 1 && job.batchInputTokens === undefined;
     const capMode = legacyJob ? settings.inputCap ?? 'context' : 'custom';
-    const signatureParts = [sourceDigest, sourceChat.map(message => Boolean(message?.is_system)),
-        beforeRevision, operation, mode, prompt, keepRecent, compressTarget, capMode,
-        legacyJob ? normalizeBatchBudget(settings.inputCapTokens) : settings.batchInputTokens, settings.apiMode, settings.secondaryUrl, settings.secondaryModel,
-        settings.instructionPosition, settings.instructionDepth, settings.instructionRole, settings.worldBookName, summaryConnectionSignature(context)];
-    if (resolvedRoute) {
-        const { route, fields } = resolvedRoute;
-        signatureParts.push(route.id, fields.chat_completion_source, fields.model, fields.custom_url, fields.reverse_proxy,
-            fields.vertexai_region, fields.zai_endpoint, fields.siliconflow_endpoint, fields.minimax_endpoint,
-            fields.custom_prompt_post_processing, fields.max_tokens, fields.temperature);
+    if (job?.version === 1) {
+        verifyLegacyJob(job, context, settings, { sourceDigest, snapshot: sourceSnapshot, beforeRevision, operation,
+            mode, prompt, keepRecent, compressTarget, capMode, resolvedRoute,
+            capTokens: legacyJob ? legacyInputLimit(settings.inputCapTokens) : settings.batchInputTokens,
+            budgetMatches: !legacyJob || settings.batchInputTokens === legacyBatchBudget(settings) });
+    } else if (!saveOnly) {
+        job = prepareSummaryJob(job, context, settings, { id: job?.id ?? `${randomId()}-job-${Date.now()}`, archiveId,
+            inputs, sourceEnd, operation, mode, modeOverride, prompt, promptOverride, combineNewSegments,
+            compressTarget, compressRounds, resolvedRoute, fromOriginals: operation === 'rebuild' && !checkpoint });
     }
-    const signature = textDigest(JSON.stringify(signatureParts));
-    if (job && (job.invalid || job.signature !== signature || (legacyJob && settings.batchInputTokens !== legacyBatchBudget(settings)))) {
-        throw new Error('原文、总结或运行设置已改变，不能直接沿用旧进度。请先放弃进度，再重新总结。');
-    }
-    job ??= { version: 1, id: `${randomId()}-job-${Date.now()}`, archiveId, signature, sourceEnd,
-        operation, modeOverride, hideEnd: MERGE_ONLY.has(operation) ? -1 : hideEnd, steps: [], result: null,
-        promptOverride, compressTarget, batchInputTokens: settings.batchInputTokens,
-        fromOriginals: operation === 'rebuild' && !checkpoint };
+    job.hideAfter = hideAfter && !MERGE_ONLY.has(operation);
+    job.hideEnd = job.hideAfter ? hideEnd : -1;
     activeRun.job = job;
     saveSummaryJob(job);
+    if (saveOnly) {
+        if (job.compression) activeRun.compression = job.compression;
+        return job.result;
+    }
     const check = () => {
         assertSummaryActive();
         const live = getContext();
@@ -2835,17 +2741,22 @@ async function generateResumableSummary(context, { archiveId, sourceChat, source
     const background = operation === 'rebuild' ? checkpoint?.content ?? '' : beforeEntry?.content ?? '';
     const previousEnd = operation === 'rebuild' ? checkpoint?.sourceEnd ?? -1 : entryMetadata(beforeEntry)?.sourceEnd ?? -1;
     const sources = MERGE_ONLY.has(operation) ? [{ label: '已有总结', text: background }]
-        : sourceChat.flatMap((message, index) => !message || index <= previousEnd
+        : sourceSnapshot.flatMap((message, index) => !message || message.empty || index <= previousEnd
             || (operation === 'summary' && message.is_system) ? []
             : [{ label: `第 ${index} 层 · ${message.name ?? (message.is_user ? '用户' : '角色')}`, text: String(message.mes ?? '') }]);
-    let budget = await inputTokenBudget(context);
+    const hostBudget = await inputTokenBudget(context);
     check();
-    budget = summaryInputBudget(budget, legacyJob && capMode === 'context');
+    const plan = planSummaryBudget(settings, hostBudget, resolvedRoute?.maxInputTokens);
+    const budget = job.version === 1 ? summaryInputBudget(hostBudget, legacyJob && capMode === 'context')
+        : plan.batch - shieldInputReserve(context, resolvedRoute);
+    const nativeBudget = operation === 'summary' && job.version !== 1 ? plan.native : budget;
     const count = async text => {
-        if (text.length * 3 <= budget) return text.length * 3;
+        if (text.length * 3 <= Math.min(nativeBudget, budget)) return text.length * 3;
         if (typeof context.getTokenCountAsync !== 'function') return text.length * 3;
         return await context.getTokenCountAsync(text, 0);
     };
+    const inputBudget = { batch: plan.batch, native: plan.native, check };
+    const request = (text, sourceOnly = true) => requestMainApiSummary(context, text, { sourceOnly, resolvedRoute, inputBudget });
     const mergeTask = mode === 'incremental'
         ? '将以下本轮新增笔记按模板的整轮字数整理为一份新增记忆，合并跨段重复的事实，只保留最后的接续状态'
         : '将按时间排列的分段总结整理为完整记忆，不遗漏仍有效的事实';
@@ -2853,55 +2764,66 @@ async function generateResumableSummary(context, { archiveId, sourceChat, source
         ? compressTask(compressTarget, merging ? '整合各段压缩结果' : '')
         : merging ? mergeTask : '整理本段全部资料，后续还会处理其他段；不要推测本段之外的事件', template, source);
     let summary = await generateSummaryJob({ job, sources, background: MERGE_ONLY.has(operation) ? '' : background,
-        merge: mode === 'merged', combineNewSegments, promptFor, count, budget, check, save: saveSummaryJob,
+        merge: mode === 'merged', combineNewSegments, promptFor, count, budget, nativeBudget, check, save: saveSummaryJob,
+        nativePrompt: operation !== 'summary' && job.version !== 1 ? prompt : null,
         progress: part => { activeRun.part = part; activeRun.stream = null; syncTaskState(); },
-        generate: text => requestMainApiSummary(context, text, { sourceOnly: true, resolvedRoute }),
+        generate: request,
         // Appended messages after a stop belong to the next task. The resumed
         // task uses its original source range, rather than the live full prompt.
         nativeGenerate: job.segmented || context.chat.length !== sourceChat.length ? null
-            : () => requestMainApiSummary(context, prompt, { sourceOnly: operation !== 'summary', resolvedRoute }),
+            : () => request(prompt, operation !== 'summary'),
     });
     if (operation === 'compress') {
         let measurement = await countSummaryTokens(context, summary);
         check();
-        for (let round = (job.compressRound ?? 1) + 1; round <= COMPRESS_ROUNDS && measurement.tokens > compressTarget; round++) {
+        for (let round = (job.compressRound ?? 1) + 1; !job.compressionStalled && round <= compressRounds && measurement.tokens > compressTarget; round++) {
             const roundPrompt = sourceTaskPrompt(compressTask(compressTarget,
                 `上一次压缩后仍有约 ${measurement.tokens} token。请再压缩到 ${compressTarget} token 以内，优先合并远期事件`), template, summary);
             if (Number.isFinite(budget) && await count(roundPrompt) > budget) break;
             check();
-            activeRun.part = `压缩第 ${round}/${COMPRESS_ROUNDS} 轮`;
+            activeRun.part = `压缩第 ${round}/${compressRounds} 轮`;
             activeRun.stream = null;
             syncTaskState();
-            const text = String(await requestMainApiSummary(context, roundPrompt, { sourceOnly: true, resolvedRoute })).trim();
+            const text = String(await request(roundPrompt)).trim();
             check();
             if (!text) break;
+            const next = await countSummaryTokens(context, text);
+            check();
+            job.compressRound = round;
+            if (next.tokens >= measurement.tokens) {
+                job.compressionStalled = true;
+                saveSummaryJob(job);
+                break;
+            }
+            measurement = next;
             summary = text;
             job.result = summary;
-            job.compressRound = round;
             saveSummaryJob(job);
-            measurement = await countSummaryTokens(context, summary);
-            check();
         }
         activeRun.compression = measurement;
+        job.compression = measurement;
+        saveSummaryJob(job);
     }
     rememberIncompleteDraft(archiveId, summary, '正文已生成，尚未确认写入世界书；继续总结会重试保存。');
     return summary;
 }
 
-function confirmMemoryUpdate(chat, checkpoint, hasMemory, keepRecent) {
+function confirmMemoryUpdate(chat, checkpoint, hasMemory, keepRecent, hideAfter) {
     const start = (checkpoint?.sourceEnd ?? -1) + 1;
     const suffix = chat.slice(start);
     const count = suffix.filter(Boolean).length;
     const hidden = suffix.filter(message => message?.is_system).length;
-    if (!count && checkpoint) return window.confirm('旧总结已覆盖当前全部原文。直接恢复这份总结并按设置隐藏旧消息？本次不调用模型。');
+    const plan = planSummaryScope(chat, keepRecent, null, { rebuild: true, hideAfter });
+    const visibility = plan.pendingCount ? `保存后新增隐藏 ${plan.pendingCount} 条，最近 ${keepRecent} 条不新增隐藏。` : '保存后不改变楼层显隐。';
+    if (!count && checkpoint) return window.confirm(`旧总结已覆盖当前全部原文。直接恢复这份总结？${hasMemory ? '当前总结将被替换，旧版保留在记录里。' : ''}本次不调用模型。${visibility}`);
     const source = checkpoint ? `沿用已核对的总结，从第 ${start} 层接着整理` : '从头整理当前聊天';
     const save = hasMemory ? '成功后替换当前总结，旧版保留在记录里。' : '总结只保存在当前聊天的记录里。';
-    return window.confirm(`${source}？\n将发送 ${count} 条原文给模型，其中 ${hidden} 条已隐藏（可能含手动隐藏的消息）。长聊天可能分多次调用。\n${save}最近 ${keepRecent} 条不新增隐藏。`);
+    return window.confirm(`${source}？\n将发送第 ${start}–${chat.length - 1} 层共 ${count} 条原文给模型，其中 ${hidden} 条已隐藏（可能含手动隐藏的消息）。长聊天可能分多次调用。\n${save}${visibility}`);
 }
 
 function memoryUpdatePrompt(template, chat, checkpoint) {
     const start = (checkpoint?.sourceEnd ?? -1) + 1;
-    const source = chat.slice(start).map((message, offset) => message == null ? '' :
+    const source = chat.slice(start).map((message, offset) => message == null || message.empty ? '' :
         `[第 ${start + offset} 层 · ${message.name ?? (message.is_user ? '用户' : '角色')}]\n${message.mes ?? ''}`).join('\n\n');
     if (!checkpoint) return sourceTaskPrompt('只根据当前聊天原文生成完整总结', template, source);
     return sourceTaskPrompt('沿用有效旧总结并更新后续记忆', template,
@@ -2909,7 +2831,8 @@ function memoryUpdatePrompt(template, chat, checkpoint) {
         + `【后续原文，从第 ${start} 层开始；包含这一区间内的隐藏消息】\n${source}`);
 }
 
-async function runLargeSummary({ manual = false, operation = 'summary', modeOverride = null, promptOverride = null, compressTarget = null, confirmUpdate = false } = {}) {
+async function runLargeSummary({ manual = false, operation = 'summary', modeOverride = null, promptOverride = null,
+    hideAfter, compressTarget = null, compressRounds = null, confirmUpdate = false, fromOriginals = false } = {}) {
     if (!['summary', 'compact', 'compress', 'rebuild'].includes(operation)) return false;
     if (promptOverride !== null && (operation !== 'summary' || typeof promptOverride !== 'string' || !promptOverride.trim())) return false;
     if (modeOverride !== null && (!Object.hasOwn(MODE_LABELS, modeOverride) || operation !== 'summary')) return false;
@@ -2927,12 +2850,14 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
         }
         return;
     }
-    if (!canSummarize(context, !manual)) {
+    // Pin the intended job across world-book reconciliation. A lost save
+    // acknowledgement may clear the job when the stored entry is read back.
+    const requestedJob = summaryJob(settledArchive(context)?.archive.archiveId);
+    const policy = currentSummaryPolicy(context, { prompt: promptOverride ?? settings.prompt });
+    if (manual ? policy.manualBlock : !policy.canCheck) {
         if (manual) {
-            const message = context.chatMetadata?.[MODULE_NAME]?.pendingContinuation
-                ? '接续记忆尚未写入，请刷新世界书状态。' : '请填写总结提示词。';
-            setStatus(message);
-            notify('warning', message);
+            setStatus(policy.manualBlock);
+            notify('warning', policy.manualBlock);
         }
         return;
     }
@@ -3000,6 +2925,13 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
         const beforeEntry = listOwnedEntries(beforeBook).find(entry => entryMetadata(entry)?.archiveId === archiveInfo.archive.archiveId);
         const beforeRevision = entryRevision(beforeEntry, ENTRY_MARKER);
         const pendingJob = summaryJob(archiveInfo.archive.archiveId);
+        if (requestedJob && requestedJob !== pendingJob) {
+            if (!pendingJob && requestedJob.id && entryMetadata(beforeEntry)?.lastOperation?.jobId === requestedJob.id) {
+                setStatus('已核对上次保存结果，世界书中已有这份总结。本次没有重新生成。');
+                return true;
+            }
+            throw new Error('当前任务已变化，请刷新当前聊天后再继续。');
+        }
         if (pendingJob && (pendingJob.invalid || pendingJob.operation !== operation || pendingJob.modeOverride !== modeOverride)) {
             throw new Error('此存档有未完成的总结，请先继续或放弃进度。');
         }
@@ -3012,16 +2944,20 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
             archiveInfo.archive.sourceChanged = true;
             context.saveMetadataDebounced?.();
         }
-        const review = memoryReview(archiveInfo.archive, Boolean(beforeEntry?.content?.trim()));
-        if (operation !== 'rebuild' && review) throw new Error(review.reason);
+        const verified = currentSummaryPolicy(context, { entry: beforeEntry, prompt: promptOverride ?? settings.prompt });
+        if (verified.unavailable) throw new Error(verified.unavailable);
+        if (operation !== 'rebuild' && verified.review && !pendingJob) throw new Error(verified.review.reason);
+        if (verified.pendingHide && !verified.review) throw new Error('总结已经保存，请先重试隐藏或保留原文。');
+        const saveOnly = isSaveOnlyJob(pendingJob);
         if (MERGE_ONLY.has(operation) && !beforeEntry?.content?.trim()) {
             const message = operation === 'compress' ? '当前存档还没有可压缩的总结。' : '当前存档还没有可合并的总结。';
             setStatus(message);
             if (manual) notify('info', message);
             return false;
         }
+        hideAfter ??= pendingJob ? pendingJob.hideAfter !== false : settings.hideAfter !== false;
         const keepRecent = Math.max(1, Math.floor(Number(settings.keepRecent) || 1));
-        const checkpoint = operation === 'rebuild' ? memoryUpdateCheckpoint(archiveRecords(beforeEntry ?? {}), sourceChat) : null;
+        const checkpoint = operation === 'rebuild' && !fromOriginals ? memoryUpdateCheckpoint(archiveRecords(beforeEntry ?? {}), sourceChat) : null;
         if (operation === 'rebuild') {
             // Only the explicit home action can approve sending the entire chat.
             // Resumed tasks must still match their original prompt and source signature.
@@ -3031,16 +2967,15 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
                 notify('warning', message);
                 return false;
             }
-            if (confirmUpdate && !pendingJob && !confirmMemoryUpdate(sourceChat, checkpoint, Boolean(beforeEntry?.content?.trim()), keepRecent)) {
+            if (confirmUpdate && !pendingJob && !confirmMemoryUpdate(sourceChat, checkpoint, Boolean(beforeEntry?.content?.trim()), keepRecent, hideAfter)) {
                 setStatus('已取消，未调用模型，原文和总结保持不变。');
                 return false;
             }
         }
+        const plan = planSummaryScope(sourceChat, keepRecent, archiveInfo.archive, { manual, hideAfter, rebuild: operation === 'rebuild' });
         const range = MERGE_ONLY.has(operation)
             ? { coveredFrom: entryMetadata(beforeEntry)?.coveredFrom ?? 0, coveredTo: entryMetadata(beforeEntry)?.coveredTo ?? -1, keepRecent }
-            : operation === 'rebuild'
-                ? { coveredFrom: 0, coveredTo: summaryScope(sourceChat, keepRecent).coveredTo, keepRecent }
-                : archiveScope(sourceChat, archiveInfo.archive, { manual }).range;
+            : plan.range ?? (pendingJob ? { coveredFrom: 0, coveredTo: plan.coveredTo, keepRecent } : null);
         if (!range) {
             const message = !beforeEntry?.content?.trim() && sourceChat.some(item => item?.is_system)
                 ? '当前没有已保存的总结，且旧楼层仍隐藏。请在首页恢复隐藏的原文后再总结。'
@@ -3054,34 +2989,37 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
             return;
         }
         const sourceSnapshot = captureMessageRange(sourceChat, sourceEnd);
+        activeRun.sourceSnapshot = sourceSnapshot;
         const sourceDigest = textDigest(JSON.stringify(sourceSnapshot.map(message => message.fingerprint)));
-        const mode = operation === 'summary' ? modeOverride ?? settings.mode : 'merged';
-        const promptStyle = settings.promptStyle;
+        const hideEnd = MERGE_ONLY.has(operation) || !hideAfter ? -1 : range.coveredTo;
+        if (hideEnd < 0 && !MERGE_ONLY.has(operation)) range.coveredTo = Math.min(sourceEnd, entryMetadata(beforeEntry)?.coveredTo ?? -1);
+        const mode = saveOnly ? pendingJob.mode : operation === 'summary' ? modeOverride ?? settings.mode : 'merged';
+        const promptStyle = saveOnly ? pendingJob.promptStyle : settings.promptStyle;
         // 单次传入的提示词（集成接口）> 压缩模板 > 用户保存的模板
-        const template = promptOverride !== null ? promptOverride
+        const template = saveOnly ? '' : promptOverride !== null ? promptOverride
             : operation === 'compress' ? promptTemplates(settings)?.compress ?? defaultPrompt(promptStyle, 'compress')
                 : operation === 'summary' && modeOverride === null ? settings.prompt : promptTemplates(settings)[mode];
         const target = operation === 'compress'
             ? Math.max(500, Math.floor(Number(compressTarget) || settings.compressTarget || DEFAULT_SETTINGS.compressTarget)) : null;
         const combineNewSegments = promptOverride === null && mode === 'incremental'
             && template.trim().replace(/\r\n?/g, '\n') === defaultPrompt(promptStyle, mode);
-        let prompt = context.substituteParamsExtended
+        let prompt = !saveOnly && context.substituteParamsExtended
             ? await context.substituteParamsExtended(template)
             : template;
         const resolvedTemplate = prompt;
         if (operation === 'compact') prompt = sourceTaskPrompt('仅合并已有总结，不加入新剧情', prompt, beforeEntry.content);
         if (operation === 'compress') prompt = sourceTaskPrompt(compressTask(target), prompt, beforeEntry.content);
-        if (operation === 'rebuild') prompt = memoryUpdatePrompt(prompt, sourceChat, checkpoint);
-        if (!String(prompt ?? '').trim()) throw new Error('总结提示词为空。');
+        if (!saveOnly && operation === 'rebuild') prompt = memoryUpdatePrompt(prompt, sourceSnapshot, checkpoint);
+        if (!saveOnly && !String(prompt ?? '').trim()) throw new Error('总结提示词为空。');
         assertSummaryActive();
 
-        updateTaskStage('generating');
-        showProgress(operation === 'compact' ? '正在合并已有总结，不改变消息可见状态…'
+        updateTaskStage(saveOnly ? 'saving' : 'generating');
+        showProgress(saveOnly ? '正在核对并保存已有正文…' : operation === 'compact' ? '正在合并已有总结，不改变消息可见状态…'
             : operation === 'compress' ? `正在压缩已有总结（目标 ${target} token），不改变消息可见状态…` : '正在大总结中，请等待…');
-        const summary = checkpoint?.sourceEnd === sourceEnd ? checkpoint.content
+        const summary = !pendingJob && checkpoint?.sourceEnd === sourceEnd ? checkpoint.content
             : await generateResumableSummary(context, { archiveId: archiveInfo.archive.archiveId, sourceChat, sourceEnd,
                 sourceDigest, beforeEntry, beforeRevision, operation, mode, modeOverride, prompt: String(prompt),
-                template: String(resolvedTemplate), combineNewSegments, checkpoint, keepRecent, hideEnd: range.coveredTo, compressTarget: target, promptOverride });
+                template: String(resolvedTemplate), combineNewSegments, checkpoint, keepRecent, sourceSnapshot, hideAfter, hideEnd, compressTarget: target, compressRounds, promptOverride });
         assertSummaryActive();
         const latestContext = getContext();
         const latestIdentity = getCharacterAndChat(latestContext);
@@ -3134,11 +3072,16 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
         const previousMeta = entryMetadata(existingEntry);
         const edit = hasWorldBookEdit(existingEntry) ? previousRecords.at(-1) : null;
         const journal = {
-            id: operationId, operation, phase: MERGE_ONLY.has(operation) ? 'complete' : 'saved',
+            id: operationId, operation, phase: hideEnd < 0 ? 'complete' : 'saved',
             jobId: activeRun.job?.id,
-            sourceEnd, sourceDigest, hideEnd: MERGE_ONLY.has(operation) ? -1 : range.coveredTo,
+            sourceEnd, sourceDigest, hideEnd,
+            ...(!MERGE_ONLY.has(operation) && hideEnd < 0 ? { hideAfter: false,
+                result: { newHidden: 0, keptVisible: plan.total - plan.hiddenCount } } : {}),
             manualEpoch: archiveInfo.archive.visibilityEpoch ?? '',
-            changes: MERGE_ONLY.has(operation) ? [] : visibilityChanges(latestContext.chat, range.coveredTo),
+            changes: visibilityChanges(latestContext.chat, hideEnd),
+            ...(!MERGE_ONLY.has(operation) ? {
+                visibleRanges: consecutiveRanges(sourceSnapshot.flatMap((m, i) => m && !m.empty && !m.is_system ? [i] : [])),
+            } : {}),
             previous: { content: existingEntry?.content ?? '', round: edit?.round ?? previousMeta?.round ?? 0,
                 coveredTo: previousMeta?.coveredTo ?? -1, sourceEnd: previousMeta?.sourceEnd ?? null,
                 sourceDigest: previousMeta?.sourceDigest ?? null, mode: edit?.mode ?? previousMeta?.mode ?? 'incremental',
@@ -3178,13 +3121,14 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
             entry.disable = true;
             entry.preventRecursion = true;
         }
+        const expectedMeta = JSON.stringify(meta);
         activeRun.saveAttempted = true;
         await latestContext.saveWorldInfo(settings.worldBookName, data, true);
         const persistedBook = await readWorldBookData(latestContext, settings.worldBookName);
         const persistedEntry = persistedBook?.entries?.[uid];
         if (persistedEntry?.content !== expectedContent || persistedEntry?.preventRecursion !== true
-            || entryMetadata(persistedEntry)?.archiveId !== meta.archiveId
-            || entryMetadata(persistedEntry)?.records?.at(-1)?.content !== String(summary).trim()) {
+            || persistedEntry.disable !== true || persistedEntry.constant !== false
+            || JSON.stringify(entryMetadata(persistedEntry)) !== expectedMeta) {
             throw new Error('大总结未能从世界书读回确认，楼层尚未隐藏。');
         }
         summaryCommitted = true;
@@ -3201,6 +3145,7 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
             notify('info', '大总结保存成功；聊天已切换，没有隐藏楼层。', '喵喵大总结');
             return;
         }
+        if (manual && !MERGE_ONLY.has(operation)) resetRunOptions(ui);
         const currentArchive = latestContext.chatMetadata[MODULE_NAME];
         currentArchive.lastSummarizedThrough = range.coveredTo;
         currentArchive.round = round;
@@ -3228,7 +3173,6 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
             return;
         }
         const hideStart = 0;
-        const hideEnd = MERGE_ONLY.has(operation) ? -1 : Math.min(range.coveredTo, liveContext.chat.length - range.keepRecent - 1);
         if (hideEnd >= hideStart) {
             await verifySummaryInjection(liveContext, persistedEntry);
             assertSummaryActive();
@@ -3255,7 +3199,7 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
                 throw new Error('总结已保存，但旧楼层未全部隐藏，请检查 /hide 命令。');
             }
         }
-        if (!MERGE_ONLY.has(operation)) await updateSavedOperation(liveContext, archiveInfo, operationId, entry => {
+        if (hideEnd >= 0) await updateSavedOperation(liveContext, archiveInfo, operationId, entry => {
             const savedOperation = entryMetadata(entry).lastOperation;
             savedOperation.phase = 'complete';
             savedOperation.result = { newHidden: journal.changes.length, keptVisible: liveContext.chat.filter(message => message && !message.is_system).length };
@@ -3267,7 +3211,8 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
         const compression = activeRun.compression;
         const overTarget = compression?.tokens > target;
         if (overTarget) {
-            completion += `。已保留最后一版，${compression.estimated ? '估算约 ' : '共 '}${compression.tokens.toLocaleString()} token，超过 ${target.toLocaleString()} token 的目标。`;
+            completion += activeRun.job?.compressionStalled ? '。本轮没有变短，已提前停止' : '';
+            completion += `。已保留最短一版，${compression.estimated ? '估算约 ' : '共 '}${compression.tokens.toLocaleString()} token，超过 ${target.toLocaleString()} token 的目标。`;
         } else if (compression?.estimated) {
             completion += '。酒馆计数器不可用，本次按字数估算长度。';
         }
@@ -3600,9 +3545,10 @@ async function readCurrentMemory(context, archiveInfo, book, { reviewSource = fa
     const findEntry = data => listOwnedEntries(data).find(item => entryMetadata(item)?.archiveId === archive.archiveId
         && entryMetadata(item)?.cardKey === archiveInfo.cardKey) ?? null;
     let entry = findEntry(book) ?? adoptChatEntry(book, archiveInfo, archive);
-    if (book && repairedBooks.get(book)?.size) {
+    const repaired = repairedEntryIds(book);
+    if (repaired.length) {
         try {
-            book = await persistRepairedBook(context, book);
+            book = await persistRepairedBook(context, book, repaired);
             entry = findEntry(book);
         } catch (error) {
             // The markers stay restored in memory; the next open tries the write again.
@@ -4213,11 +4159,18 @@ function syncSettingsState() {
 }
 
 function syncExternalRouteUi() {
+    syncBudgetPreview();
     const option = ui?.querySelector('.als-external-option');
     if (option) {
         option.disabled = !externalRoute;
         option.textContent = externalRoute ? `外部线路 · ${externalRoute.label}` : '外部线路（未就绪）';
     }
+    const migration = Boolean(settings?.secondaryUrl && settingsDraft?.apiMode === 'external');
+    setUiHidden('.als-connection-migration', !migration);
+    setUiHidden('.als-clear-secondary', !migration || !verifiedSecondaryRoute || settingsAreDirty());
+    setUiText('.als-migration-status', verifiedSecondaryRoute
+        ? '已用相同地址和模型验证酒馆连接。可在保存设置后清理旧配置。'
+        : '旧副 API 配置仍保留。外部线路使用酒馆密钥引用、地址和模型一致，且成功生成后，可在这里清理旧配置。');
     setUiText('.als-external-status', externalRoute && !externalRouteFailed
         ? `外部线路已注册：${externalRoute.label}` : '外部线路未就绪：需要蓝图预设的副 API 中心');
 }
@@ -4260,11 +4213,19 @@ function onChatContentChanged(messageIndex) {
     liteContextRevision++;
     const context = getContext();
     const archive = context?.chatMetadata?.[MODULE_NAME];
+    if (activeRun?.sourceSnapshot && !activeRun.committed && activeRun.archiveId === archive?.archiveId
+        && (!Number.isInteger(messageIndex) || messageIndex < activeRun.sourceSnapshot.length)) activeRun.sourceEdited = true;
     if (releaseVisibleBranch(archive, context?.chat)) context.saveMetadataDebounced?.();
     if (archive?.sourceDigest && (!Number.isInteger(messageIndex) || !Number.isInteger(archive.sourceEnd) || messageIndex <= archive.sourceEnd)) {
         refreshSourceValidity();
     }
     syncActionState();
+}
+
+function syncBudgetPreview() {
+    if (!ui || !settingsDraft?.batchInputTokens) return;
+    const plan = planSummaryBudget(settingsDraft, currentInputBudget, externalRouteDisplay?.maxInputTokens);
+    setUiText('.als-effective-budget', describeSummaryBudget(settingsDraft, plan));
 }
 
 function syncBudgetWarning() {
@@ -4282,12 +4243,12 @@ async function refreshBudgetWarning() {
         const budget = await inputTokenBudget(getContext());
         if (revision !== budgetCheckRevision || !settings.enabled) return;
         currentInputBudget = budget;
+        syncBudgetPreview();
         syncBudgetWarning();
         syncActionState();
     } catch { /* Unknown host budget must not block a summary or change settings. */ }
 }
 
-let excerptSource = null;
 
 function syncActionState() {
     publishIntegrationState();
@@ -4299,76 +4260,55 @@ function syncActionState() {
     const journal = edited ? null : entryMetadata(entry)?.lastOperation;
     const draftArchiveId = archive?.chatId === context?.chatId && archive?.cardKey === getCharacterAndChat(context)?.cardKey ? archive?.archiveId : null;
     const job = summaryJob(draftArchiveId);
-    const hasJobRange = Number.isInteger(job?.hideEnd);
-    const scope = archiveScope(context?.chat ?? [], archive, { manual: true, job,
+    const once = readRunOptions(ui, settings, job);
+    const scope = planSummaryScope(context?.chat ?? [], settings.keepRecent, archive, { manual: true, job,
+        hideAfter: once.hideAfter, rebuild: once.source !== 'visible',
         pendingHideEnd: journal?.phase === 'saved' ? journal.hideEnd : -1 });
     const hasMemory = Boolean(entry?.content?.trim());
-    const review = memoryReview(archive, hasMemory);
+    const policy = currentSummaryPolicy(context, { scope, entry });
+    const { review, primary } = policy;
     const needsRebuild = Boolean(review);
     // Rendering/stream progress must not rehash the entire chat. Source review
     // runs on content events and again at the actual save/generation boundaries.
     const retained = Boolean(archive?.sourceChangeAcknowledgement && !archive.sourceChanged);
-    const progressNote = ui.querySelector('.als-progress-note');
-    if (progressNote) {
-        progressNote.hidden = !job || Boolean(activeRun);
-        progressNote.textContent = job?.invalid ? '本地进度无法读取，请放弃进度后重新总结。'
-            : job?.result ? (job.operation === 'compress' ? '继续时会从最近一版压缩结果接着处理。' : '正文已生成，继续时会重试保存，不再调用模型。')
-                : job?.steps.length ? `已完成 ${job.steps.length} 次生成${job.total ? `，原文共 ${job.total} 段` : ''}，继续时只处理未完成部分。`
-                    : job ? '本轮还没有生成结果，继续后会从本轮开头处理。' : '';
-        if (job?.storageError) progressNote.textContent += ' 浏览器存储失败，进度仅保留在本页；刷新前请导出草稿。';
-    }
-    const discardProgress = ui.querySelector('.als-discard-progress');
-    if (discardProgress) {
-        discardProgress.hidden = !job || Boolean(activeRun);
-        discardProgress.disabled = Boolean(sendLockDepth);
-    }
     loadIncompleteDraft(draftArchiveId);
     const incomplete = incompleteResults.get(draftArchiveId);
-    const incompletePanel = ui.querySelector('.als-incomplete-result');
-    if (incompletePanel) incompletePanel.hidden = !incomplete || (activeRun?.archiveId === archive?.archiveId && activeRun?.stage === 'generating');
-    const incompleteText = ui.querySelector('.als-incomplete-text');
-    if (incompleteText) incompleteText.value = incomplete?.content ?? '';
-    setUiText('.als-incomplete-reason', incomplete?.reason ?? '');
-    setUiText('.als-draft-state', incomplete?.storageError ? '浏览器存储操作失败。已有正文仍可复制或下载；刷新前请先导出。'
-        : incomplete?.persisted ? '已保存在当前浏览器，刷新后可继续查看。未完成正文不会自动注入或隐藏消息。'
-        : '正文正在本页暂存，尚未确认写入本地；请按需导出。');
-    for (const selector of ['.als-incomplete-copy', '.als-incomplete-download']) {
-        const button = ui.querySelector(selector);
-        if (button) button.disabled = !incomplete?.content;
-    }
-    const deleteDraft = ui.querySelector('.als-incomplete-delete');
-    if (deleteDraft) deleteDraft.disabled = Boolean(sendLockDepth);
-    const retryDraft = ui.querySelector('.als-incomplete-retry');
-    if (retryDraft) { retryDraft.hidden = !incomplete?.storageError; retryDraft.disabled = Boolean(sendLockDepth); }
+    renderProgress(ui, { job, activeRun, archive, locked: Boolean(sendLockDepth), incomplete });
     const current = getCharacterAndChat(context);
     const busy = !settings.enabled || Boolean(sendLockDepth) || !current;
-    const canRestoreHidden = Boolean(settings.enabled && current && !hasMemory && scope.hiddenCount && !job
-        && !archive?.pendingContinuation && !archive?.pendingSummarySave);
-    const lost = Boolean(settings.enabled && current && archive?.memoryLost);
-    const canRestoreBackup = lost && archive.memoryBackup?.archiveId === archive.archiveId;
+    const { canRestore: canRestoreHidden, lost, backup: canRestoreBackup, canReview: reviewAvailable } = policy;
     const needsOriginals = canRestoreHidden && !scope.range && !review;
-    const reviewAvailable = !job && !lost && !archive?.pendingContinuation && !archive?.pendingSummarySave
-        && !(journal?.combinedRestorePending && !journal.messagesRestored);
     const canImport = canImportInto(context);
-    const compressReason = !settings.enabled ? '请先启用插件。'
-        : !current ? '请先打开单人聊天。'
-        : sendLockDepth ? '当前正在处理总结，请稍候。'
-        : archive?.pendingSummarySave ? '请先刷新世界书，确认上次写入结果。'
-        : job ? '请先继续或放弃未完成的总结。'
-        : needsRebuild ? '请先处理原文变化，再压缩记忆。'
-        : !hasMemory ? '当前聊天还没有已保存的总结。' : '';
+    const compressReason = sendLockDepth ? '当前正在处理总结，请稍候。'
+        : policy.toolBlock || (!hasMemory ? '当前聊天还没有已保存的总结。' : '');
     setUiText('.als-compress-reason', compressReason);
     setUiHidden('.als-compress-reason', !compressReason);
+    renderRunOptions(ui, { primary, review, job, once, busy, scope, hasMemory, settings });
+    const rebuildDisabled = busy || !scope.total || Boolean(policy.manualBlock || job || (policy.pendingHide && !review));
+    setUiHidden('.als-restart', needsRebuild && !hasMemory);
+    const covered = !busy && hasMemory && !edited && policy.canReview && !review && !policy.pendingHide
+        ? coveredCandidates(context.chat, scope.coveredTo, archive, entryMetadata(entry)) : [];
+    setUiHidden('.als-hide-covered', !covered.length);
+    setUiText('.als-hide-covered-help', covered.length ? `可隐藏 ${covered.length} 条，最远到第 ${covered.at(-1)} 层。不调用模型。` : '');
+    setUiHidden('.als-keep-visible', busy || primary?.id !== 'retry-hide');
+    setUiHidden('.als-continue-source', !hasMemory || needsRebuild);
+    setUiHidden('.als-compress', !hasMemory);
+    setUiText('.als-tools-help', policy.toolBlock);
+    setUiHidden('.als-tools-help', !policy.toolBlock || Boolean(review || job || policy.pendingHide || lost));
     const controls = {
-        '.als-resume': busy || !job || job.invalid || Boolean(archive?.pendingSummarySave),
-        '.als-run': busy || needsRebuild || !scope.range || lost,
+        '.als-hide-covered': !covered.length,
+        '.als-keep-visible': busy || primary?.id !== 'retry-hide',
+        '.als-restart': rebuildDisabled,
+        '.als-continue-source': rebuildDisabled || !hasMemory,
+        '.als-resume': busy || !job || job.invalid || Boolean(policy.manualBlock),
+        '.als-run': busy || !policy.canRun,
         '.als-restore-backup': busy || !canRestoreBackup,
         '.als-accept-loss': busy || !lost,
         '.als-restore-orphaned': busy || !canRestoreHidden,
-        '.als-compact': busy || Boolean(job) || !hasMemory || needsRebuild,
-        '.als-compress': Boolean(sendLockDepth),
+        '.als-compact': busy || !policy.canUseMemory,
+        '.als-compress': busy || !policy.canUseMemory,
         '.als-compress-confirm': Boolean(compressReason),
-        '.als-rebuild': busy || !reviewAvailable || !(needsRebuild || retained),
+        '.als-rebuild': busy || !reviewAvailable || Boolean(policy.manualBlock) || !(needsRebuild || retained),
         '.als-retain-memory': busy || !reviewAvailable || !review?.keep || journal?.phase === 'saved',
         '.als-retry-hide': busy || needsRebuild || journal?.phase !== 'saved' || journal.hideEnd < 0,
         '.als-restore': busy || !journal?.changes?.length || Boolean(journal?.messagesRestored),
@@ -4392,11 +4332,11 @@ function syncActionState() {
     setUiText('.als-undo-restore', journal?.combinedRestorePending ? '继续恢复本次原文' : '撤销本次整理');
     setUiHidden('.als-undo-restore', !journal || journal.phase === 'undone');
     setUiHidden('.als-recovery', !journal);
-    setUiHidden('.als-retry-hide', journal?.phase !== 'saved' || Boolean(journal?.messagesRestored));
+    setUiHidden('.als-retry-hide', primary?.id === 'retry-hide' || journal?.phase !== 'saved' || Boolean(journal?.messagesRestored));
     setUiHidden('.als-compact', !hasMemory);
     const rebuild = ui.querySelector('.als-rebuild');
     if (rebuild) {
-        rebuild.hidden = !reviewAvailable || !(needsRebuild || retained);
+        rebuild.hidden = !reviewAvailable || !(needsRebuild || retained) || (primary?.id === 'rebuild' && Boolean(ui.querySelector('.als-next-action')));
         rebuild.textContent = review?.action ?? '按最新原文更新';
     }
     setUiHidden('.als-source-warning', !retained || !reviewAvailable);
@@ -4404,11 +4344,11 @@ function syncActionState() {
     setUiText('.als-retain-memory', review?.keep ?? '');
     const total = scope.hiddenCount + scope.pendingCount + scope.keptCount;
     const autoState = automaticStatus(settings, archive, journal, { hasChat: Boolean(current), busy: Boolean(sendLockDepth),
-        hasWork: scope.range?.coveredTo >= 0, chatLength: context?.chat?.length ?? 0 });
+        policy, hasWork: scope.range?.coveredTo >= 0, chatLength: context?.chat?.length ?? 0 });
     const stopped = Boolean(job && !busy);
     const autoRunning = Boolean(activeRun?.automatic && !activeRun.cancelled);
     const externalUnavailable = settings.apiMode === 'external' && (!externalRoute || externalRouteFailed);
-    const autoReady = Boolean(autoState.active && !stopped && !activeRun && !needsOriginals && !externalUnavailable);
+    const autoReady = Boolean(autoState.active && !policy.paused && !stopped && !activeRun && !needsOriginals && !externalUnavailable);
     const statusHeading = ui.querySelector('.als-state-heading');
     if (statusHeading) statusHeading.dataset.autoActive = String(autoRunning || autoReady);
     setUiText('.als-state-badge', activeRun?.cancelled ? '正在停止'
@@ -4416,8 +4356,9 @@ function syncActionState() {
         : activeRun?.stage === 'restoring' ? '正在恢复本次原文'
         : activeRun?.operation === 'compress' ? '正在压缩已有总结'
         : activeRun ? '正在整理'
-        : stopped ? (job.operation === 'compress' ? '有一轮压缩未完成' : '有一轮总结未完成')
         : lost && !busy ? '总结丢失，已暂停发送'
+        : policy.unavailable || policy.restoring || review || policy.pendingHide ? autoState.label
+        : stopped ? (isSaveOnlyJob(job) ? '正文待保存' : job.operation === 'compress' ? '有一轮压缩未完成' : '有一轮总结未完成')
         : externalUnavailable && !busy ? '外部线路未就绪' : needsOriginals && !busy ? '旧楼层仍隐藏' : !settings.prompt?.trim() && !busy ? '缺少总结提示词'
         : autoReady ? '自动总结已开启' : autoState.label === '手动模式' ? '仅手动总结' : autoState.label);
     setUiText('.als-chat-title', current?.chatName ?? '请选择一个聊天存档');
@@ -4425,19 +4366,10 @@ function syncActionState() {
     setUiText('.als-auto-status', stopped ? '有未完成的总结，可继续或放弃进度；不会自动重试。' : autoState.reason);
     setUiText('.als-token-count', Number.isFinite(archive?.lastPromptTokens) ? (archive.liteEstimate ? '≈ ' : '') + archive.lastPromptTokens.toLocaleString() : '—');
     setUiText('.als-token-threshold', budgetWarning || (settings.autoEnabled ? `自动触发阈值 ${Number(settings.threshold).toLocaleString()} token` : '手动模式下，可按需刷新计数。'));
-    setUiText('.als-hidden-count', `${scope.hiddenCount} 条`);
-    setUiText('.als-hide-count', `${scope.pendingCount} 条`);
-    setUiText('.als-keep-count', `${scope.keptCount} 条`);
-    setUiText('.als-hide-range', scope.pendingCount ? `第 0–${scope.hideEnd} 层内` : '无待隐藏消息');
-    setUiText('.als-keep-range', hasJobRange ? '本次范围外的原文保留' : scope.recentCount ? `最近 ${scope.recentCount} 条不新增隐藏` : '等待聊天内容');
-    for (const [selector, count] of [['.als-range-hidden', scope.hiddenCount], ['.als-range-old', scope.pendingCount], ['.als-range-recent', scope.keptCount]]) {
-        const segment = ui.querySelector(selector);
-        if (segment) { segment.style.flexGrow = String(count); segment.hidden = !count; }
-    }
     setUiText('.als-runtime-mode', settings.mode === 'merged' ? '合并全文' : '追加新增');
     setUiText('.als-runtime-style', PROMPT_STYLE_LABELS[settings.promptStyle]);
     setUiText('.als-runtime-threshold', settings.enabled && settings.autoEnabled ? `${Number(settings.threshold).toLocaleString()} token` : '已关闭');
-    setUiText('.als-runtime-keep', `最近 ${settings.keepRecent} 条`);
+    setUiText('.als-runtime-keep', settings.hideAfter === false ? '全部保留' : `最近 ${settings.keepRecent} 条`);
     const mainProvider = context?.mainApi === 'openai' ? context.chatCompletionSettings?.chat_completion_source
         : context?.mainApi === 'textgenerationwebui' ? context.textCompletionSettings?.type : context?.mainApi;
     const mainLabel = { custom: '自定义连接', openai: 'OpenAI', claude: 'Claude', openrouter: 'OpenRouter' }[mainProvider] ?? mainProvider;
@@ -4458,76 +4390,33 @@ function syncActionState() {
         setUiText('.als-gemini-state', settings.geminiShieldInput === null ? '随模型默认 · Gemini 4 默认开启' : '已保存手动选择');
     }
     const actionContext = !settings.enabled ? '启用插件后可整理；记录页仍可查看历史。'
-        : externalUnavailable ? '外部线路未就绪：需要蓝图预设的副 API 中心。'
         : lost ? `${lostCause(archive)}，这个聊天的总结丢失了，旧楼层仍隐藏着。选择前暂停发送。${canRestoreBackup
             ? '聊天存档里有总结备份，可以原样恢复，不调用模型。' : '这份总结没有备份（1.8.0 之前保存的），可以恢复隐藏的原文，之后的总结会重新整理。'}`
         : archive?.pendingContinuation ? `接续记忆尚未写入，请检查世界书“${archive.pendingContinuation.bookName}”并刷新。`
         : archive?.pendingSummarySave ? '上次写入结果尚未确认，请先刷新世界书状态。'
         : journal?.combinedRestorePending && !journal.messagesRestored ? '总结已撤销，原文尚未全部恢复。继续恢复不会再次撤销或重新生成。'
+        : job && !job.invalid && policy.manualBlock ? policy.manualBlock
         : job && !job.invalid ? (job.operation === 'compress' ? '本次只处理已保存的总结。' : `本轮范围截至第 ${job.sourceEnd} 层。停止后新增的消息留到下一轮。`)
-        : review ? review.reason
+        : review ? review.reason + (policy.manualBlock || '')
         : archive?.coverageBlocked ? '上次未能核实总结用到的聊天原文。检查聊天历史、上下文长度和会改写请求的扩展后，可手动重试。' + (entry ? '点「查看完整记忆」可核对手改正文。' : '')
-        : journal?.phase === 'saved' ? '总结已保存，隐藏未完成。请在“恢复与撤销”中只重试隐藏，无需再次总结。'
+        : policy.pendingHide ? '总结已保存。可以只重试隐藏，也可以让原文保持可见。两种操作都不调用模型。'
+        : externalUnavailable ? '外部线路未就绪，请检查蓝图预设的副 API 中心。'
         : !settings.prompt?.trim() ? '请在设置的「自定义提示词」填写总结指令。'
         : canRestoreHidden ? `当前没有已保存的总结，仍有 ${scope.hiddenCount} 条原文处于隐藏状态。${needsOriginals ? '请先恢复原文再总结。' : '可先恢复，再让总结读取这些楼层。'}`
         : scope.range ? ''
+        : hasMemory && scope.sourceEnd !== null && !scope.added ? `上次总结到第 ${scope.sourceEnd} 层，暂无新增剧情。`
         : total <= scope.recentCount ? '暂时没有新的可见原文。'
         : '没有可处理的旧消息：旧消息已总结、已隐藏或正文为空。';
     setUiText('.als-action-context', actionContext);
-    const showAutoReason = !activeRun && !stopped && (!actionContext || (canRestoreHidden && scope.range && !needsRebuild));
+    const showAutoReason = !activeRun && !stopped && autoState.label !== '手动模式' && (!actionContext || (canRestoreHidden && scope.range && !needsRebuild));
     setUiText('.als-home-status-detail', showAutoReason ? autoState.reason : '');
     setUiHidden('.als-world-book-edit', !edited);
     setUiText('.als-summary-result', summaryResultText(journal));
     setUiText('.als-token-comparison', tokenComparisonText(archive?.lastSummaryTokens, journal));
-    const suggested = canRestoreBackup ? ['.als-restore-backup', '从聊天存档恢复总结']
-        : lost && canRestoreHidden ? ['.als-restore-orphaned', '恢复隐藏的原文']
-        : archive?.pendingContinuation ? ['.als-book-check', '重试导入总结']
-        : archive?.pendingSummarySave ? ['.als-book-check', '确认上次操作结果']
-        : journal?.combinedRestorePending && !journal.messagesRestored ? ['.als-undo-restore', '继续恢复本次原文']
-        : job ? ['.als-resume', job.operation === 'compress' ? '继续压缩' : job.result ? '重试保存（不重新生成）' : '继续总结']
-        : review ? ['.als-rebuild', review.action]
-        : journal?.phase === 'saved' && !journal.messagesRestored && journal.hideEnd >= 0 ? ['.als-retry-hide', '只重试隐藏（不重新生成）']
-        : needsOriginals ? ['.als-restore-orphaned', '恢复隐藏的原文']
-        : !scope.range && entry?.content?.trim() ? ['.als-view-current', '查看完整记忆'] : null;
-    setUiHidden('.als-restore-orphaned', !canRestoreHidden || suggested?.[0] === '.als-restore-orphaned');
-    setUiHidden('.als-accept-loss', !lost);
-    const reading = suggested?.[0] === '.als-view-current' && !activeRun && !archive?.pendingSummarySave;
-    const lastRecord = entry ? activeRecords(archiveRecords(entry)).at(-1) : null;
-    setUiHidden('.als-scope', !scope.range || Boolean(suggested && !archive?.coverageBlocked));
-    setUiHidden('.als-memory-result', !reading);
-    setUiHidden('.als-view-current', !hasMemory || (reading && !busy));
-    setUiHidden('.als-empty-memory', !current || hasMemory || Boolean(job));
-    setUiText('.als-scope-title', scope.hiddenCount || entry ? '整理当前可见剧情' : `本次总结全部 ${total} 条消息`);
-    setUiText('.als-scope-description', scope.hideEnd < 0 ? '可手动总结，保存后不隐藏任何消息。'
-        : `保存后隐藏较早的 ${scope.pendingCount} 条，保留 ${scope.keptCount} 条可见原文。隐藏范围截至第 ${scope.hideEnd} 层。`);
-    if (reading) {
-        const excerpt = ui.querySelector('.als-memory-excerpt');
-        const source = lastRecord?.content && entry.content.endsWith(lastRecord.content) ? lastRecord.content : entry.content;
-        if (excerpt && excerptSource !== source) {
-            excerpt.textContent = memoryExcerpt(source);
-            excerptSource = source;
-        }
-    } else {
-        excerptSource = null;
-        setUiText('.als-memory-excerpt', '');
-    }
-    const nextAction = ui.querySelector('.als-next-action');
-    if (nextAction) {
-        nextAction.hidden = !suggested || Boolean(activeRun) || (reading && busy);
-        nextAction.textContent = suggested?.[1] ?? '';
-        nextAction.dataset.target = suggested?.[0] ?? '';
-        nextAction.disabled = busy || Boolean(ui.querySelector(suggested?.[0] ?? '.als-run')?.disabled);
-    }
-    const runButton = ui.querySelector('.als-run');
-    if (runButton) {
-        runButton.hidden = Boolean(activeRun) || Boolean(suggested);
-        runButton.classList?.toggle('als-primary', !suggested);
-    }
-    if (rebuild && nextAction && suggested?.[0] === '.als-rebuild') rebuild.hidden = true;
-    const detail = ui.querySelector('.als-last-operation');
-    if (detail) detail.textContent = entry ? `${sourceDescription(lastRecord)}。`
-        + (journal?.phase === 'undone' ? '最近一次总结已撤销。' : '')
-        : '当前存档暂无总结。';
+    setUiHidden('.als-restore-orphaned', !canRestoreHidden || primary?.id === 'restore-orphaned');
+    setUiHidden('.als-accept-loss', !lost || primary?.id === 'accept-loss');
+    setUiHidden('.als-discard-progress', !job || Boolean(activeRun) || primary?.id === 'discard-progress');
+    renderOverviewActions(ui, { primary, activeRun, controls, busy, scope, job, hasMemory, journal, once, entry, current });
     floatingPanel?.update({ busy: Boolean(activeRun || sendLockDepth), enabled: settings.enabled, autoEnabled: settings.autoEnabled,
         pauseReason: !autoReady && !activeRun && !sendLockDepth ? actionContext || autoState.reason : '',
         tokens: archive?.lastPromptTokens, estimated: archive?.liteEstimate });
@@ -4536,13 +4425,14 @@ function syncActionState() {
 
 function populateSettingsDraft() {
     const controls = {
-        enabled: '.als-enabled', autoEnabled: '.als-auto-enabled', liteChecks: '.als-lite-checks', streamSummary: '.als-stream-summary', threshold: '.als-threshold', keepRecent: '.als-keep',
+        enabled: '.als-enabled', autoEnabled: '.als-auto-enabled', liteChecks: '.als-lite-checks', streamSummary: '.als-stream-summary', threshold: '.als-threshold', keepRecent: '.als-keep', hideAfter: '.als-hide-after',
         worldBookName: '.als-book', depth: '.als-depth', mode: '.als-settings-mode', promptStyle: '.als-settings-style',
         instructionPosition: '.als-instruction-position', instructionDepth: '.als-instruction-depth',
         instructionRole: '.als-instruction-role',
         apiMode: '.als-api-mode', secondaryUrl: '.als-secondary-url',
         secondaryKey: '.als-secondary-key', secondaryModel: '.als-secondary-model',
-        batchInputTokens: '.als-input-cap-tokens', compressTarget: '.als-compress-target',
+        batchBudgetMode: '.als-batch-budget-mode', batchInputTokens: '.als-input-cap-tokens',
+        secondaryMaxTokens: '.als-secondary-max-tokens', compressTarget: '.als-compress-target', compressRounds: '.als-compress-rounds',
     };
     for (const [key, selector] of Object.entries(controls)) {
         const input = ui.querySelector(selector);
@@ -4557,6 +4447,16 @@ function populateSettingsDraft() {
 
 async function saveSettingsDraft() {
     if (sendLockDepth) return;
+    const limits = ['.als-input-cap-tokens', '.als-compress-target'];
+    if (settingsDraft.apiMode === 'secondary') limits.push('.als-secondary-max-tokens');
+    for (const selector of limits) {
+        const field = ui.querySelector(selector);
+        if (field?.validity?.valid === false) {
+            field.closest('details')?.setAttribute('open', '');
+            field.reportValidity();
+            return;
+        }
+    }
     const name = String(settingsDraft.worldBookName).trim();
     if (!name || /[\\/:*?"<>|\x00-\x1f]/.test(name) || /[. ]$/.test(name)) {
         notify('warning', '请填写有效的世界书名称。');
@@ -4610,6 +4510,10 @@ async function saveSettingsDraft() {
         }
         settings.prompt = promptTemplates(settings)[settings.mode];
         await persistSettingsNow();
+        if (settings.apiMode !== 'external' || settings.secondaryUrl !== previousSettings.secondaryUrl
+            || settings.secondaryKey !== previousSettings.secondaryKey || settings.secondaryModel !== previousSettings.secondaryModel) {
+            verifiedSecondaryRoute = null;
+        }
         directoryData = null;
         closeSummaryPreview({ focus: false });
         populateSettingsDraft();
@@ -4810,27 +4714,25 @@ async function renderSettings() {
         });
     }
     bindInput('.als-threshold', 'threshold', value => Math.max(1, Math.floor(Number(value) || DEFAULT_SETTINGS.threshold)));
+    bindInput('.als-hide-after', 'hideAfter');
     bindInput('.als-keep', 'keepRecent', value => Math.max(1, Math.floor(Number(value) || DEFAULT_SETTINGS.keepRecent)));
     bindInput('.als-book', 'worldBookName', value => String(value).trim());
     bindInput('.als-depth', 'depth', value => Math.max(0, Math.floor(Number(value) || 0)));
     const modeSelect = ui.querySelector('.als-settings-mode');
     const compressionDialog = ui.querySelector('.als-compress-dialog');
     const compressionInput = ui.querySelector('.als-compress-once-target');
+    const compressionRounds = ui.querySelector('.als-compress-once-rounds');
     const compressionConfirm = ui.querySelector('.als-compress-confirm');
     let compressionChat = null;
     const openCompression = () => {
         if (sendLockDepth || compressionDialog.open) return;
         compressionChat = getCharacterAndChat(getContext());
         compressionInput.value = settings.compressTarget;
+        compressionRounds.value = String(settings.compressRounds);
         syncActionState();
         compressionDialog.showModal();
     };
     modeSelect.addEventListener('change', () => {
-        if (modeSelect.value === 'compress') {
-            modeSelect.value = settingsDraft.mode;
-            openCompression();
-            return;
-        }
         settingsDraft.mode = modeSelect.value;
         syncPromptEditor();
         syncSettingsState();
@@ -4853,10 +4755,12 @@ async function renderSettings() {
         if (compressionConfirm.disabled || !Number.isSafeInteger(target) || target < 500) return;
         compressionDialog.close();
         showTab('overview');
-        void runLargeSummary({ operation: 'compress', compressTarget: target });
+        void runLargeSummary({ operation: 'compress', compressTarget: target,
+            compressRounds: normalizeRounds(compressionRounds.value, settings.compressRounds) });
     });
     bindInput('.als-settings-style', 'promptStyle', String);
     bindInput('.als-api-mode', 'apiMode', String);
+    ui.querySelector('.als-clear-secondary').addEventListener('click', () => void clearVerifiedSecondary());
     bindInput('.als-secondary-url', 'secondaryUrl', value => String(value).trim());
     bindInput('.als-secondary-key', 'secondaryKey', String);
     bindInput('.als-secondary-model', 'secondaryModel', value => String(value).trim());
@@ -4881,7 +4785,10 @@ async function renderSettings() {
     bindInput('.als-instruction-position', 'instructionPosition', String);
     bindInput('.als-instruction-depth', 'instructionDepth', value => Math.min(10000, Math.max(0, Math.floor(Number(value) || 0))));
     bindInput('.als-instruction-role', 'instructionRole', Number);
+    bindInput('.als-batch-budget-mode', 'batchBudgetMode', value => value === 'manual' ? 'manual' : 'auto');
     bindInput('.als-input-cap-tokens', 'batchInputTokens', normalizeBatchBudget);
+    bindInput('.als-secondary-max-tokens', 'secondaryMaxTokens', value => positiveTokenLimit(value, DEFAULT_SETTINGS.secondaryMaxTokens));
+    bindInput('.als-compress-rounds', 'compressRounds', value => normalizeRounds(value, DEFAULT_SETTINGS.compressRounds));
     bindInput('.als-compress-target', 'compressTarget', value => Math.max(500, Math.floor(Number(value) || DEFAULT_SETTINGS.compressTarget)));
     ui.querySelector('.als-prompt-mode').addEventListener('change', event => changeMode(event.target.value));
     ui.querySelector('.als-prompt-style').addEventListener('change', event => changePromptStyle(event.target.value));
@@ -4942,18 +4849,6 @@ async function renderSettings() {
     ui.querySelector('.als-prompt-save').addEventListener('click', () => void savePromptDraft());
     ui.querySelector('.als-prompt-use').addEventListener('click', () => void savePromptDraft({ use: true }));
     ui.querySelector('.als-edit-running').addEventListener('click', editRunningTemplate);
-    ui.querySelector('.als-next-action').addEventListener('click', event => {
-        if (sendLockDepth) return;
-        const target = event.currentTarget.dataset.target;
-        if (['.als-book-check', '.als-rebuild', '.als-retry-hide', '.als-view-current', '.als-undo-restore', '.als-resume', '.als-restore-orphaned', '.als-restore-backup'].includes(target)) ui.querySelector(target)?.click();
-    });
-    ui.querySelector('.als-restore-backup').addEventListener('click', () => void restoreMemoryBackup());
-    ui.querySelector('.als-accept-loss').addEventListener('click', () => void acceptMemoryLoss());
-    ui.querySelector('.als-restore-orphaned').addEventListener('click', () => void restoreOrphanedMessages().catch(error => {
-        const message = `恢复隐藏原文失败：${error.message}`;
-        setStatus(message);
-        notify('warning', message);
-    }));
     ui.querySelector('.als-prompt-discard').addEventListener('click', () => {
         if (sendLockDepth) return;
         promptDrafts[promptDraftKey()] = savedEditorPrompt();
@@ -4964,16 +4859,10 @@ async function renderSettings() {
         promptDrafts[promptDraftKey()] = defaultPrompt(promptEditorStyle, promptEditorMode);
         syncPromptEditor();
     });
-    ui.querySelector('.als-run').addEventListener('click', () => runLargeSummary({ manual: true }));
-    ui.querySelector('.als-compact').addEventListener('click', () => runLargeSummary({ operation: 'compact' }));
-    ui.querySelector('.als-compress').addEventListener('click', openCompression);
-    ui.querySelector('.als-rebuild').addEventListener('click', () => void runLargeSummary({ operation: 'rebuild', confirmUpdate: true }));
-    ui.querySelector('.als-retain-memory').addEventListener('click', () => void retainCurrentMemory());
     ui.querySelector('.als-cancel').addEventListener('click', cancelCurrentTask);
-    ui.querySelector('.als-resume').addEventListener('click', () => void resumeSummaryJob());
     const discardDialog = ui.querySelector('.als-discard-dialog');
     let discardTarget = null;
-    ui.querySelector('.als-discard-progress').addEventListener('click', () => {
+    const openDiscard = () => {
         if (sendLockDepth || discardDialog.open) return;
         const archiveId = getContext()?.chatMetadata?.[MODULE_NAME]?.archiveId;
         const job = summaryJob(archiveId);
@@ -4984,7 +4873,7 @@ async function renderSettings() {
             ? '将清除当前聊天无法读取的本地总结进度。'
             : `将清除当前聊天这次任务的本地进度，包含 ${completed} 次已完成的生成${job.result ? '和待保存的结果' : ''}。`;
         discardDialog.showModal();
-    });
+    };
     discardDialog.addEventListener('keydown', event => { if (event.key === 'Escape') event.stopPropagation(); });
     discardDialog.addEventListener('close', () => { discardTarget = null; });
     discardDialog.querySelector('.als-discard-cancel').addEventListener('click', () => discardDialog.close());
@@ -5021,22 +4910,20 @@ async function renderSettings() {
     });
     ui.querySelector('.als-record-recovery').addEventListener('click', () => {
         showTab('overview');
-        ui.querySelector('.als-chat-details').open = true;
-        const recovery = ui.querySelector('.als-recovery');
-        recovery.open = true;
-        recovery.querySelector('summary').focus();
+        ui.querySelector('.als-more').open = true;
+        ui.querySelector('.als-recovery h4').focus();
     });
     ui.querySelector('.als-go-settings').addEventListener('click', () => {
         showTab('settings');
         ui.querySelector('.als-settings-title').focus();
     });
-    ui.querySelector('.als-view-current').addEventListener('click', async () => {
+    const viewCurrent = async () => {
         const id = getContext()?.chatMetadata?.[MODULE_NAME]?.archiveId;
         await showTab('directory');
         if (!id || currentTab !== 'directory' || getContext()?.chatMetadata?.[MODULE_NAME]?.archiveId !== id) return;
         const entry = listOwnedEntries(directoryData).find(item => entryMetadata(item)?.archiveId === id);
         if (entry) showSummary(entry);
-    });
+    };
     ui.querySelector('.als-carry-current').addEventListener('click', () =>
         void carrySummary(currentSummaryEntry).catch(error => notify('error', error.message)));
     ui.querySelector('.als-choose-import').addEventListener('click', async () => {
@@ -5067,10 +4954,37 @@ async function renderSettings() {
         setStatus('正在重新计算当前上下文 token…');
         scheduleVisibilityRefresh(getContext(), { manual: true });
     });
-    for (const [selector, action] of [['.als-retry-hide', 'retry'], ['.als-restore', 'restore'], ['.als-undo', 'undo'], ['.als-undo-restore', 'undo-restore']]) {
-        ui.querySelector(selector).addEventListener('click', () => void recoverLatestSummary(action));
-    }
-    ui.querySelector('.als-book-check').addEventListener('click', () => void scheduleChatSync({ reviewSource: true }));
+    const options = () => readRunOptions(ui, settings, summaryJob(getContext()?.chatMetadata?.[MODULE_NAME]?.archiveId));
+    const rebuild = fromOriginals => runLargeSummary({ operation: 'rebuild', confirmUpdate: true, fromOriginals, hideAfter: options().hideAfter });
+    bindOverview(ui, syncActionState, {
+        run: () => {
+            const { source, modeOverride, hideAfter } = options();
+            return source === 'visible' ? runLargeSummary({ manual: true, modeOverride, hideAfter }) : rebuild(source === 'all');
+        },
+        rebuild: () => rebuild(false),
+        restart: () => rebuild(true),
+        'continue-source': () => rebuild(false),
+        'retain-memory': retainCurrentMemory,
+        compact: () => runLargeSummary({ operation: 'compact' }),
+        compress: openCompression,
+        resume: () => resumeSummaryJob({ hideAfter: options().hideAfter }),
+        'discard-progress': openDiscard,
+        'view-current': viewCurrent,
+        'book-check': () => scheduleChatSync({ reviewSource: true }),
+        'restore-backup': restoreMemoryBackup,
+        'accept-loss': acceptMemoryLoss,
+        'restore-orphaned': () => restoreOrphanedMessages().catch(error => {
+            const message = '恢复隐藏原文失败，' + error.message;
+            setStatus(message);
+            notify('warning', message);
+        }),
+        'hide-covered': () => recoverLatestSummary('hide-covered'),
+        'keep-visible': () => recoverLatestSummary('keep-visible'),
+        'retry-hide': () => recoverLatestSummary('retry'),
+        restore: () => recoverLatestSummary('restore'),
+        undo: () => recoverLatestSummary('undo'),
+        'undo-restore': () => recoverLatestSummary('undo-restore'),
+    });
     for (const selector of ['.als-directory-search', '.als-card-filter']) {
         ui.querySelector(selector).addEventListener(selector.includes('search') ? 'input' : 'change', () => {
             directoryPage = 0;
@@ -5167,6 +5081,7 @@ function initialize() {
     void refreshBudgetWarning();
     context.eventSource.on(context.eventTypes.GENERATION_ENDED, onGenerationEnded);
     context.eventSource.on(context.eventTypes.CHAT_CHANGED, () => {
+        resetRunOptions(ui);
         currentSummaryEntry = null;
         closeSummaryPreview({ focus: false });
         syncActionState();
@@ -5182,6 +5097,7 @@ function initialize() {
         void scheduleChatSync();
     });
     context.eventSource.on(context.eventTypes.CHAT_CREATED, () => {
+        resetRunOptions(ui);
         void scheduleChatSync();
     });
     if (settings.enabled) void scheduleChatSync();

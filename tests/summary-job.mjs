@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createSummaryJobStore, generateSummaryJob, splitSummarySources, summaryConnectionSignature } from '../modules/summary-job.js';
+import { createSummaryJobStore, generateSummaryJob, isSaveOnlyJob, prepareSummaryJob, splitSummarySources,
+    summaryConnectionSignature, verifySummaryInputs } from '../modules/summary-job.js';
 import { createIdleWatchdog } from '../modules/network.js';
 
 const newJob = () => ({ version: 1, id: 'task-a', archiveId: 'a', signature: 'source-v1', sourceEnd: 12,
@@ -22,6 +23,65 @@ test('resume signatures survive host prompt caches, UI changes and property reor
     context.chatCompletionSettings.custom_model = 'model-a';
     context.chatCompletionSettings.temp_openai = 0.5;
     assert.notEqual(summaryConnectionSignature(context), signature);
+});
+
+test('resume checks locate changed originals and visibility in sparse chats, separately from the destination book', () => {
+    const source = new Array(173);
+    source[4] = { fingerprint: 'f4', is_system: true };
+    source[98] = { fingerprint: 'f98', is_system: false };
+    source[172] = { fingerprint: 'f172', is_system: false };
+    const job = { version: 2, inputs: verifySummaryInputs(null, source, 'book', 'revision') };
+    const changed = structuredClone(source);
+    changed[98].is_system = true;
+    assert.throws(() => verifySummaryInputs(job, changed, 'book', 'revision'), /64–127.*显隐/);
+    changed[98].is_system = false;
+    changed[172].fingerprint = 'updated';
+    assert.throws(() => verifySummaryInputs(job, changed, 'book', 'revision'), /128–172.*原文/);
+    assert.throws(() => verifySummaryInputs(job, source, 'book', 'later'), /世界书/);
+    assert.throws(() => verifySummaryInputs(job, source, 'new-book', 'revision'), /世界书/);
+    assert.deepEqual(verifySummaryInputs(job, source, 'book', 'revision'), job.inputs);
+});
+
+test('v2 progress keeps source and connection details out of storage and checks generation arguments individually', () => {
+    const context = { mainApi: 'openai' };
+    const settings = { apiMode: 'external', keepRecent: 8, promptStyle: 'memory', batchInputTokens: 24000 };
+    const resolvedRoute = { route: { id: 'private-route' }, fields: { model: 'private-model', custom_url: 'https://private.test',
+        secret_id: 'private-id', custom_include_headers: 'private-headers' }, maxInputTokens: 24000 };
+    const inputs = verifySummaryInputs(null, [{ fingerprint: 'private-original', is_system: false }], 'private-book', 'private-revision');
+    const params = { id: 'task', archiveId: 'a', inputs, sourceEnd: 0, operation: 'summary', mode: 'incremental',
+        modeOverride: null, prompt: 'private-template', resolvedRoute };
+    const job = prepareSummaryJob(null, context, settings, params);
+    job.hideAfter = true;
+    const saved = JSON.stringify(job);
+    assert.doesNotMatch(saved, /private/);
+    const store = createSummaryJobStore(() => ({ getItem: () => saved }));
+    const loaded = store.read('a');
+    settings.keepRecent = 15;
+    settings.streamSummary = false;
+    settings.secondaryModel = 'inactive-route';
+    assert.equal(prepareSummaryJob(loaded, context, settings, params), loaded);
+    assert.throws(() => prepareSummaryJob(loaded, context, settings, { ...params, prompt: 'new' }), /模板/);
+    resolvedRoute.maxInputTokens = 12000;
+    assert.throws(() => prepareSummaryJob(loaded, context, settings, params), /预算/);
+    resolvedRoute.maxInputTokens = 24000;
+    resolvedRoute.fields.model = 'updated';
+    assert.throws(() => prepareSummaryJob(loaded, context, settings, params), /模型/);
+    for (const change of [{ inputs: { ...inputs, groups: [] } }, { mode: 'merged' }, { operation: 'rebuild' }]) {
+        const broken = createSummaryJobStore(() => ({ getItem: () => JSON.stringify({ ...job, ...change }) }));
+        assert.throws(() => broken.read('a'), /无法读取/);
+    }
+});
+
+test('save-only retry requires a fully generated result and a finished compression loop', () => {
+    const job = { version: 2, operation: 'summary', result: null };
+    assert.equal(isSaveOnlyJob(job), false);
+    job.result = 'summary';
+    assert.equal(isSaveOnlyJob(job), true);
+    job.operation = 'compress';
+    assert.equal(isSaveOnlyJob(job), false);
+    job.compression = { tokens: 390, estimated: true };
+    assert.equal(isSaveOnlyJob(job), true);
+    assert.equal(isSaveOnlyJob({ ...job, version: 1 }), false);
 });
 
 test('oversized Unicode floors split without losing text, floor gaps or surrogate pairs', async () => {

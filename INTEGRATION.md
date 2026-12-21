@@ -13,18 +13,28 @@ cache-busted URL: the installed extension owns initialization.
 
 ## State
 
-`getState()` returns a frozen snapshot: `ready`, `enabled`, `autoEnabled`, `busy`,
-`paused`, `stage`, `tokens`, `sourceVersion`, `capabilities` (1.6.0: `runManual.template`,
-`compress`, `inputCap`; absent in older versions), `externalRoute` (1.7.0, described below), and a short `message`. It contains no
+`getState()` returns a frozen snapshot with `ready`, `enabled`, `autoEnabled`, `busy`,
+`paused`, `stage`, `tokens`, `tokensEstimated`, `sourceVersion`, `capabilities`,
+`externalRoute` and a short `message`. It contains no
 settings object, credentials, chat identity, prompt or summary text. The event
 `detail` has the same shape. `tokens: null` means no count is available. When
 `tokensEstimated` is true, `tokens` is a Lite estimate from the last input and reply.
 
+Read `autoEnabled` for the saved automatic trigger preference. `paused` reflects
+the panel's automatic checks, including pending saves, missing memory, unfinished
+jobs, source changes and incomplete hiding. A paused chat may still allow a
+manual action. Use `message` for display and open the panel for recovery choices.
+
 ## Actions
 
-- `await runManual()` uses the saved mode and template.
+- `await runManual()` uses the saved mode, template and post-save visibility setting.
 - `await runManual({ mode: 'incremental' | 'merged' })` chooses a mode for this run
-  only; it does not save or alter the user's mode or settings drafts.
+  only, leaving the user's mode and settings drafts intact.
+- `await runManual({ hideAfter: false })` (1.10.0) saves the summary and keeps
+  message visibility unchanged. Pass `true` to apply the saved recent-message
+  count after verification. Only ordinary summaries can hide messages.
+  Check `api.getState().capabilities?.includes('runManual.hideAfter')` before
+  relying on this option. Older builds may ignore it and hide messages.
 - `await runManual({ operation: 'compact' })` merges existing summaries only.
 - `await runManual({ mode, template: '…' })` (1.6.0) uses the given template for
   this run only. It is not saved and does not alter the user's templates, mode or
@@ -34,8 +44,9 @@ settings object, credentials, chat identity, prompt or summary text. The event
   throws `TypeError`.
 - `await runManual({ operation: 'compress', target })` (1.6.0) compresses the
   existing summary to `target` tokens (default: the user's setting, minimum 500).
-  The result is counted with the host tokenizer and compressed again if needed, at
-  most three rounds. Like `compact`, it never changes message visibility.
+  The panel's round limit applies (1–6, default 3). Compression stops when the
+  target is met or a further round fails to shorten the result. One round can
+  require multiple requests. Like `compact`, it never changes message visibility.
 - `await setEnabled(boolean)` uses the native switch, cancellation, archive
   activation and confirmed settings-save path. `true` means persistence was
   confirmed; archive cleanup/synchronization may still be busy. Turning off while
@@ -46,6 +57,11 @@ Actions return `false` when not ready, disabled or busy, or when the native acti
 does not complete successfully. Invalid mode/operation/type throws `TypeError`.
 All summary checks, locking, save verification and hiding remain in the native
 engine. Rebuild, deletion and recovery continue through the original panel.
+
+Jobs started in 1.10.0 check the original messages, their visibility and
+the destination summary before resuming. Changing the post-save preference
+or the recent-message count alone does not invalidate generated text.
+Older jobs retain their original validation rules.
 
 ## External route (1.7.0)
 
@@ -66,10 +82,17 @@ chat-completions backend (other fields are ignored):
   `minimax_endpoint`, `custom_prompt_post_processing`, `max_tokens`, `temperature`.
 - Optional `label` is display text for the resolved connection, never sent to the backend.
   Supply a label that contains no credentials.
+- Optional `max_input_tokens` (1.10.0) declares a positive integer input limit
+  for planning batches. The extension uses the smaller of this value and the
+  user's batch cap. The full Tavern prompt also respects the host input budget.
+  Without a declared limit, dedicated source batches use the user's cap.
+  This field is never forwarded to the backend. Use `max_tokens` for the output limit.
 
 The resolver runs when a summary is generated, and its result is pinned for
-that run, including its segments. A resumed task resolves the current route
-again and verifies the connection's identity/model before reusing its progress.
+that run, including its segments. Resuming generation resolves the route
+again and verifies its identity, model and generation limits. A completed
+1.10.0 job awaiting only a save can retry the write without resolving the route
+or requesting another model response.
 Only the whitelisted connection fields are accepted. Messages are assembled by
 Tavern; `type`, `n`, and streaming remain under the extension's control. If absent,
 `max_tokens` defaults to 65536 and `custom_prompt_post_processing` inherits the

@@ -952,11 +952,11 @@ test('the current chat switches from confirmed range to saved text; recovery tak
     assert.equal(c('.als-memory-result').hidden, false);
     assert.equal(c('.als-scope').hidden, true);
     assert.equal(c('.als-undo-restore').hidden, false);
-    assert.equal(c('.als-next-action').dataset.target, '.als-view-current');
+    assert.equal(c('.als-next-action').dataset.action, 'view-current');
     f.context.chatMetadata.auto_large_summary.pendingSummarySave = true;
     f.api.evaluate('syncActionState()');
     assert.equal(c('.als-memory-result').hidden, true);
-    assert.equal(c('.als-next-action').dataset.target, '.als-book-check');
+    assert.equal(c('.als-next-action').dataset.action, 'book-check');
 });
 
 test('overview promotes repair and saved results, without executing the suggested action', async () => {
@@ -967,18 +967,18 @@ test('overview promotes repair and saved results, without executing the suggeste
     f.controls.set('.als-auto-status', {});
     f.context.executeSlashCommandsWithOptions = async () => { throw new Error('hide unavailable'); };
     await f.api.runLargeSummary({ manual: true });
-    assert.equal(c('.als-next-action').dataset.target, '.als-retry-hide');
+    assert.equal(c('.als-next-action').dataset.action, 'retry-hide');
     assert.equal(c('.als-run').hidden, true);
     const writes = f.writes.length;
     f.api.evaluate('syncActionState()');
     assert.equal(f.writes.length, writes);
     f.context.chatMetadata.auto_large_summary.sourceChanged = true;
     f.api.evaluate('syncActionState()');
-    assert.equal(c('.als-next-action').dataset.target, '.als-rebuild');
+    assert.equal(c('.als-next-action').dataset.action, 'rebuild');
     assert.match(c('.als-auto-status').textContent, /原文已改变/);
     f.context.chatMetadata.auto_large_summary.pendingSummarySave = true;
     f.api.evaluate('syncActionState()');
-    assert.equal(c('.als-next-action').dataset.target, '.als-book-check');
+    assert.equal(c('.als-next-action').dataset.action, 'book-check');
 });
 
 test('editing the running template preserves other drafts and makes unsaved runtime changes explicit', async () => {
@@ -3394,7 +3394,7 @@ for (const partial of [false, true]) {
         const before = structuredClone(child.chat);
         const writes = f.writes.length;
         assert.equal(archive.branch.needsRebuild, true);
-        assert.equal(c('.als-next-action').dataset.target, '.als-rebuild');
+        assert.equal(c('.als-next-action').dataset.action, 'rebuild');
         assert.equal(c('.als-next-action').disabled, false);
         assert.equal(c('.als-retain-memory').hidden, false);
         assert.equal(c('.als-retain-memory').textContent, partial ? '保留当前总结' : '跳过隐藏楼层');
@@ -3649,6 +3649,72 @@ test('branch inheritance uses actual source endpoint, not the earlier hide bound
     assert.equal(info.archive.lastSummarizedThrough, 9);
     assert.equal(info.archive.sourceEnd, 29);
     assert.equal(info.archive.branch.needsRebuild, false);
+});
+
+test('a copied archive retains verified hides but discards parent recovery flags and estimates', async () => {
+    const f = await fixture();
+    f.prepareSummary();
+    await f.api.runLargeSummary();
+    const parent = f.context.chatMetadata.auto_large_summary;
+    Object.assign(parent, { undoAtLength: 30, bookMovedFrom: '旧书', lastPromptTokens: 777,
+        lastSummaryTokens: 123, liteEstimate: true, autoTriggerArmed: false, summaryStillOverThreshold: true,
+        sourceChanged: true, sourceChangeAcknowledgement: { round: 1 }, customExtensionField: 42 });
+    const child = { ...f.context, chatId: 'branch-clean', chat: structuredClone(f.context.chat),
+        chatMetadata: structuredClone(f.context.chatMetadata) };
+    f.setContext(child);
+    const { archive } = await f.api.evaluate('ensureArchive()');
+    for (const key of ['undoAtLength', 'bookMovedFrom', 'lastPromptTokens', 'lastSummaryTokens', 'liteEstimate',
+        'memoryBackup', 'sourceChanged', 'sourceChangeAcknowledgement']) assert.equal(Object.hasOwn(archive, key), false, key);
+    assert.equal(archive.autoTriggerArmed, true);
+    assert.equal(archive.summaryStillOverThreshold, false);
+    assert.equal(archive.customExtensionField, 42);
+    assert.equal(archive.summaryHidden.changes.length, 10);
+    assert.equal(parent.undoAtLength, 30);
+    await f.api.evaluate('(async () => initializeBranchArchive(getContext(), await ensureArchive(), __fixtures.book()))()');
+    assert.equal(archive.sourceDigest, parent.sourceDigest);
+    assert.equal(archive.lastSummarizedThrough, 9);
+    assert.equal(archive.sourceEnd, 29);
+    assert.equal(archive.branch.needsRebuild, false);
+});
+
+test('branch initialization after a delay cannot inherit past the original fork even if the new text matches', async () => {
+    const f = await fixture();
+    f.prepareSummary();
+    await f.api.runLargeSummary();
+    const child = { ...f.context, chatId: 'branch-delayed', chat: structuredClone(f.context.chat.slice(0, 15)),
+        chatMetadata: structuredClone(f.context.chatMetadata) };
+    f.setContext(child);
+    const { archive } = await f.api.evaluate('ensureArchive()');
+    assert.equal(archive.branch.point, 14);
+    child.chat.push(...structuredClone(f.context.chat.slice(15)));
+    const writes = f.writes.length;
+    await f.api.evaluate('(async () => initializeBranchArchive(getContext(), await ensureArchive(), __fixtures.book()))()');
+    assert.equal(bookEntry(f), undefined);
+    assert.equal(f.writes.length, writes);
+    assert.equal(archive.lastSummarizedThrough, -1);
+    assert.equal(archive.sourceEnd, null);
+    assert.equal(archive.branch.needsRebuild, true);
+});
+
+test('a branch cannot adopt an unmarked parent with the same truncated title and keeps its recovery choice', async () => {
+    const f = await fixture();
+    const title = '长聊天'.repeat(40);
+    f.context.chatId = title + '-parent';
+    f.prepareSummary();
+    assert.equal(await f.api.runLargeSummary(), true);
+    const book = stripMarkers(f.sandbox.__fixtures.book());
+    delete f.api.state().settings.entryIndex;
+    const child = { ...f.context, chatId: title + '-branch', chat: structuredClone(f.context.chat.slice(0, 15)),
+        chatMetadata: structuredClone(f.context.chatMetadata) };
+    f.setContext(child);
+    const info = await f.api.evaluate('ensureArchive()');
+    const writes = f.writes.length;
+    await f.api.evaluate('initializeBranchArchive')(child, info, book);
+    assert.equal(await f.api.evaluate('readCurrentMemory')(child, info, book), null);
+    assert.equal(info.archive.branch.needsRebuild, true);
+    assert.equal(info.archive.round, 0);
+    assert.equal(f.writes.length, writes);
+    assert.equal(Object.values(book.entries)[0].extensions, undefined);
 });
 
 test('renaming a chat with the same host integrity preserves identity and history', async () => {
@@ -4494,7 +4560,10 @@ test('discard refuses the old confirmation after switching to another chat', asy
     assert.match(f.controls.get('.als-status').textContent, /聊天或总结任务已变化/);
 });
 
-for (const change of ['source', 'visibility', 'settings', 'worldbook']) test(`stopped summary rejects changed ${change} without new model calls`, async () => {
+for (const [change, reason] of [
+    ['source', /第 0–5 层的原文/], ['visibility', /第 0–5 层的楼层显隐/], ['settings', /模板/],
+    ['worldbook', /世界书名称或这份总结/], ['model', /模型、线路/], ['budget', /输入预算/],
+]) test(`stopped summary rejects changed ${change} without new model calls`, async () => {
     const f = await fixture({ keepRecent: 2 });
     prepareLongSummary(f);
     f.api.evaluate(`__fixtures.calls = 0; requestMainApiSummary = async () => {
@@ -4506,12 +4575,105 @@ for (const change of ['source', 'visibility', 'settings', 'worldbook']) test(`st
     if (change === 'visibility') f.context.chat[0].is_system = true;
     if (change === 'settings') f.api.evaluate('settings.prompt += " changed";');
     if (change === 'worldbook') await f.context.saveWorldInfo('test', { entries: { 0: ownedSummaryEntry(0, 'archive-a') } });
+    if (change === 'model') f.context.chatCompletionSettings = { custom_model: 'different' };
+    if (change === 'budget') f.api.evaluate('settings.batchInputTokens += 100;');
     const beforeWrites = f.writes.length;
     await f.api.evaluate('resumeSummaryJob()');
     assert.equal(f.api.evaluate('__fixtures.calls'), calls);
     assert.equal(f.writes.length, beforeWrites);
     assert.equal(f.executed.length, 0);
     assert.ok(f.api.evaluate('summaryJob("archive-a")'));
+    assert.match(f.controls.get('.als-status').textContent, reason);
+});
+
+test('a resumed segmented summary accepts new retention and hide choices without regenerating completed steps', async () => {
+    const storage = new Map();
+    const f = await fixture({ keepRecent: 2 }, storage);
+    prepareLongSummary(f);
+    f.api.evaluate(`requestMainApiSummary = async (_, prompt) => {
+        if (__fixtures.first) throw new Error('stopped');
+        __fixtures.first = prompt;
+        return '第一份笔记';
+    };`);
+    await f.api.runLargeSummary({ manual: true });
+    const g = await fixture({ keepRecent: 4, streamSummary: false }, storage);
+    prepareLongSummary(g);
+    g.context.chatMetadata = structuredClone(f.context.chatMetadata);
+    g.sandbox.__fixtures.first = f.sandbox.__fixtures.first;
+    g.api.evaluate(`requestMainApiSummary = async (_, prompt) => {
+        if (prompt === __fixtures.first) throw new Error('duplicate generation');
+        return prompt.includes('第一份笔记') ? '合并完成' : '后续笔记';
+    };`);
+    assert.equal(await g.api.evaluate('resumeSummaryJob({hideAfter:false})'), true);
+    assert.equal(bookEntry(g).content, '合并完成');
+    assert.equal(bookEntry(g).extensions.auto_large_summary.sourceEnd, 5);
+    assert.deepEqual(g.executed, []);
+});
+
+for (const packed of [false, true]) test(`version 1 progress still checks the original ${packed ? 'packed' : 'balanced'} signature`, async () => {
+    const { summaryConnectionSignature } = await import('../modules/summary-job.js');
+    const { textDigest, historyDigest } = await import('../modules/summary-model.js');
+    const storage = new Map();
+    const f = await fixture({ inputCap: 'safe', inputCapTokens: 12000 }, storage);
+    f.prepareSummary();
+    await f.api.evaluate('ensureArchive()');
+    const s = f.api.state().settings;
+    const signature = textDigest(JSON.stringify([historyDigest(f.context.chat), f.context.chat.map(m => m.is_system),
+        null, 'summary', s.mode, s.prompt, s.keepRecent, null, packed ? 'custom' : 'safe', packed ? 24000 : 12000,
+        s.apiMode, s.secondaryUrl, s.secondaryModel, s.instructionPosition, s.instructionDepth, s.instructionRole,
+        s.worldBookName, summaryConnectionSignature(f.context)]));
+    storage.set('meow-large-summary-job-v1:archive-a', JSON.stringify({
+        version: 1, id: 'before-upgrade', archiveId: 'archive-a', signature, sourceEnd: 29,
+        operation: 'summary', modeOverride: null, promptOverride: null, compressTarget: null,
+        hideEnd: 9, steps: [], result: '旧任务正文', ...(packed ? { batchInputTokens: 24000 } : {}),
+    }));
+    f.api.evaluate('summaryJobs.clear(); requestMainApiSummary = async () => { throw new Error("unexpected generation"); };');
+    f.context.chat[0].is_system = true;
+    assert.notEqual(await f.api.evaluate('resumeSummaryJob()'), true);
+    assert.match(f.controls.get('.als-status').textContent, /旧版进度/);
+    f.context.chat[0].is_system = false;
+    assert.equal(await f.api.evaluate('resumeSummaryJob()'), true);
+    assert.equal(bookEntry(f).content, '旧任务正文');
+});
+
+for (const change of ['none', 'source', 'visibility', 'destination']) test(`save retry offline with changed ${change} checks the original source and destination`, async () => {
+    const storage = new Map();
+    const f = await fixture({ apiMode: 'external', mode: 'incremental' }, storage);
+    f.prepareSummary();
+    f.sandbox.window.MeowLargeSummary.setExternalRoute({ id: 'test', label: 'test',
+        resolve: async () => ({ chat_completion_source: 'custom', model: 'test' }) });
+    f.context.saveWorldInfo = async () => { throw new Error('write failed'); };
+    f.api.evaluate('requestMainApiSummary = async () => "保留上次的正文";');
+    await f.api.runLargeSummary({ manual: true });
+    assert.equal(f.api.evaluate('summaryJob("archive-a").result'), '保留上次的正文');
+
+    const g = await fixture({ apiMode: 'external', promptStyle: 'memory', mode: 'merged', keepRecent: 7 }, storage);
+    g.prepareSummary();
+    g.context.chatMetadata = structuredClone(f.context.chatMetadata);
+    g.api.evaluate(`reconcileArchiveMetadata(getContext().chatMetadata.auto_large_summary, null);
+        settings.prompt = '';
+        requestMainApiSummary = async () => { throw new Error('must not regenerate'); };
+        resolveExternalRoute = async () => { throw new Error('must not connect'); };`);
+    g.context.substituteParamsExtended = () => { throw new Error('must not rerun macros'); };
+    if (change === 'destination') await g.context.saveWorldInfo('test', { entries: { 0: ownedSummaryEntry(0, 'archive-a') } });
+    if (change === 'source') g.context.chat[10].mes += 'changed';
+    if (change === 'visibility') g.context.chat[27].is_system = true;
+    const writes = g.writes.length;
+    const result = await g.api.evaluate('resumeSummaryJob()');
+    if (change === 'none') {
+        assert.equal(result, true);
+        assert.equal(bookEntry(g).content, '保留上次的正文');
+        const record = bookEntry(g).extensions.auto_large_summary.records.at(-1);
+        assert.equal(record.mode, 'incremental');
+        assert.equal(record.promptStyle, 'traditional');
+        assert.deepEqual(g.executed, ['/hide 0-22']);
+    } else {
+        assert.notEqual(result, true);
+        assert.equal(g.writes.length, writes);
+        assert.deepEqual(g.executed, []);
+        assert.equal(g.api.evaluate('summaryJob("archive-a").result'), '保留上次的正文');
+        assert.match(g.controls.get('.als-status').textContent, /原文或候选回复|楼层显隐|世界书名称/);
+    }
 });
 
 test('complete output retries an unsuccessful write without another model request', async () => {
@@ -4705,6 +4867,27 @@ test('compression resumes the final retry after a failure without exceeding thre
     assert.equal(f.sandbox.__fixtures.calls, 4);
     assert.equal(bookEntry(f).content.length, 600);
     assert.match(f.controls.get('.als-status').textContent, /600 token，超过 500 token 的目标/);
+});
+
+test('completed compression retries a failed save offline without rerunning the model or tokenizer', async () => {
+    const f = await fixture({ autoEnabled: false, compressTarget: 500 });
+    f.prepareSummary();
+    assert.equal(await f.api.runLargeSummary({ manual: true }), true);
+    f.sandbox.__fixtures.previous = structuredClone(bookEntry(f));
+    const save = f.context.saveWorldInfo;
+    f.context.saveWorldInfo = async () => { throw new Error('write failed'); };
+    f.api.evaluate(`requestMainApiSummary = async () => '压缩后正文';`);
+    await f.api.runLargeSummary({ operation: 'compress', compressRounds: 1 });
+    const job = f.api.evaluate('summaryJob("archive-a")');
+    assert.equal(job.compressRounds, 1);
+    assert.ok(job.compression);
+    f.context.saveWorldInfo = save;
+    f.api.evaluate(`reconcileArchiveMetadata(getContext().chatMetadata.auto_large_summary, __fixtures.previous);
+        settings.apiMode = 'external';
+        countSummaryTokens = async () => { throw new Error('unexpected token count'); };
+        requestMainApiSummary = async () => { throw new Error('unexpected request'); };`);
+    assert.equal(await f.api.evaluate('resumeSummaryJob()'), true);
+    assert.equal(bookEntry(f).content, '压缩后正文');
 });
 
 test('oversized saved memory is compressed in bounded segments with the target in each request', async () => {
@@ -5061,4 +5244,589 @@ test('moving to a book that already holds this chat takes it over without a lost
     assert.equal(archive().lastSummarizedThrough, 5);
     assert.equal(f.api.evaluate('memoryBlockReason()'), '');
     assert.deepEqual(lit('新书'), [0]);
+});
+
+// Input/output budgets belong to the actual summary route.
+test('budget preview distinguishes assembly and batch limits, including after saving settings', async () => {
+    const f = await fixture({ batchInputTokens: 50000 });
+    f.controls.set('.als-effective-budget', {});
+    const preview = () => f.controls.get('.als-effective-budget').textContent;
+    f.api.evaluate('currentInputBudget = 20000; syncBudgetPreview()');
+    assert.match(preview(), /14,000.*主连接可用输入的 70%/);
+    f.api.evaluate('settingsDraft.batchBudgetMode = "manual"; syncBudgetPreview()');
+    assert.match(preview(), /20,000.*主连接可用输入/);
+    assert.doesNotMatch(preview(), /70%/);
+    f.api.evaluate(`settingsDraft.apiMode = "secondary"; settingsDraft.secondaryModel = "example";
+        settingsDraft.secondaryUrl = "https://secondary.test/v1";
+        settingsDraft.secondaryMaxTokens = 8192; settingsDraft.compressRounds = 1;
+        scheduleChatSync = async () => {}; syncBudgetPreview()`);
+    assert.match(preview(), /50,000.*副 API.*20,000/);
+    await f.api.saveSettingsDraft();
+    const g = await fixture(f.savedPreferences.at(-1).auto_large_summary);
+    assert.equal(g.api.state().settings.batchBudgetMode, 'manual');
+    assert.equal(g.api.state().settings.compressRounds, 1);
+    assert.equal(g.api.buildSecondaryRequest(g.context, { prompt: '输入' }, g.api.getSecondaryConfig()).max_tokens, 8192);
+    g.api.evaluate('activeRun = { job: { version: 1 } }');
+    assert.equal(g.api.buildSecondaryRequest(g.context, { prompt: '旧任务' }, g.api.getSecondaryConfig()).max_tokens, 65536);
+});
+
+test('an invalid output budget is reported on save only for the selected secondary API', async () => {
+    const f = await fixture({ apiMode: 'secondary', secondaryModel: 'demo', secondaryUrl: 'https://secondary.test/v1' });
+    let reports = 0;
+    f.controls.set('.als-secondary-max-tokens', {
+        validity: { valid: false }, closest: () => null, reportValidity: () => reports++,
+    });
+    f.api.evaluate('settingsDraft.batchInputTokens = 15000; scheduleChatSync = async () => {}');
+    await f.api.saveSettingsDraft();
+    assert.equal(reports, 1);
+    assert.notEqual(f.api.state().settings.batchInputTokens, 15000);
+    f.api.evaluate('settingsDraft.apiMode = "main"');
+    await f.api.saveSettingsDraft();
+    assert.equal(reports, 1);
+    assert.equal(f.api.state().settings.batchInputTokens, 15000);
+});
+
+test('invalid budget preferences revert to safe defaults without changing other saved limits', async () => {
+    const f = await fixture({ batchBudgetMode: 'weird', secondaryMaxTokens: -5, compressRounds: 35, batchInputTokens: 43123 });
+    const s = f.api.state().settings;
+    assert.equal(s.batchBudgetMode, 'auto');
+    assert.equal(s.secondaryMaxTokens, 65536);
+    assert.equal(s.compressRounds, 3);
+    assert.equal(s.batchInputTokens, 43123);
+});
+
+test('external input declarations are planning-only and never override the route output limit', async () => {
+    const f = await fixture({ apiMode: 'external', batchInputTokens: 50000, secondaryMaxTokens: 8096 });
+    f.controls.set('.als-effective-budget', {});
+    f.sandbox.window.MeowLargeSummary.setExternalRoute({ id: 'demo', label: '测试线路', resolve: async () => ({
+        chat_completion_source: 'custom', model: 'demo', max_input_tokens: 30000, max_tokens: 2168,
+    }) });
+    const route = await f.api.evaluate('resolveExternalRoute()');
+    assert.equal(route.maxInputTokens, 30000);
+    const payload = f.api.evaluate('buildExternalRequest')(f.context, { prompt: '摘要' }, route.fields);
+    assert.equal(payload.max_tokens, 2168);
+    assert.ok(!Object.hasOwn(payload, 'max_input_tokens'));
+    assert.match(f.controls.get('.als-effective-budget').textContent, /30,000.*外部线路/);
+    f.sandbox.window.MeowLargeSummary.setExternalRoute({ id: 'bad', label: '错误声明', resolve: async () => ({
+        chat_completion_source: 'custom', model: 'demo', max_input_tokens: -1,
+    }) });
+    await assert.rejects(f.api.evaluate('resolveExternalRoute()'), /外部线路/);
+});
+
+for (const apiMode of ['main', 'secondary', 'external']) {
+    test(`a small host assembly budget only limits full assembly and main-model requests (${apiMode})`, async () => {
+        const f = await fixture({ apiMode, autoEnabled: false, batchInputTokens: 24000, secondaryModel: 'demo',
+            secondaryUrl: 'https://example.test/v1', prompts: { incremental: '只记要点' } });
+        if (apiMode === 'external') f.sandbox.window.MeowLargeSummary.setExternalRoute({
+            id: 'demo', label: '测试线路', resolve: async () => ({ chat_completion_source: 'custom', model: 'demo', max_input_tokens: 5000 }),
+        });
+        f.prepareSummary();
+        f.context.mainApi = 'openai';
+        f.context.chatCompletionSettings = { openai_max_context: 6000, openai_max_tokens: 2000 };
+        f.context.getTokenCountAsync = async text => text.length;
+        f.context.chat.forEach(message => { message.mes += '记'.repeat(300); });
+        f.api.evaluate(`__fixtures.sent = []; requestMainApiSummary = async (_, prompt, options) => {
+            __fixtures.sent.push({ length: prompt.length, sourceOnly: options.sourceOnly });
+            return '已整理';
+        }`);
+        assert.equal(await f.api.runLargeSummary({ manual: true }), true);
+        const sent = f.sandbox.__fixtures.sent;
+        assert.ok(sent.every(part => part.sourceOnly));
+        const limit = { main: 2800, secondary: 24000, external: 5000 }[apiMode];
+        assert.ok(sent.every(part => part.length <= limit));
+        if (apiMode === 'secondary') assert.equal(sent.length, 1);
+        else assert.ok(sent.length > 1);
+        if (apiMode !== 'main') assert.ok(sent.some(part => part.length > 2800), 'target budget is used');
+    });
+}
+
+for (const scenario of ['main', 'secondary', 'external', 'text', 'missing floor', 'tokenizer error', 'Gemini batches']) {
+    test(`final request budget checks the assembled payload before fetch (${scenario})`, async () => {
+        const shielded = scenario === 'Gemini batches';
+        const apiMode = shielded || scenario === 'external' ? 'external' : scenario === 'secondary' ? 'secondary' : 'main';
+        const f = await fixture({ apiMode, autoEnabled: false, streamSummary: false, batchInputTokens: 4000,
+            secondaryUrl: 'https://secondary.test/v1', secondaryKey: 'fixture-key', secondaryModel: 'demo',
+            prompts: { incremental: '只记要点' } });
+        f.sandbox.TextEncoder = TextEncoder;
+        if (apiMode === 'external') f.sandbox.window.MeowLargeSummary.setExternalRoute({
+            id: 'demo', label: '测试线路', resolve: async () => ({
+                chat_completion_source: 'custom', model: shielded ? 'gemini-4-demo' : 'demo', max_input_tokens: 2500,
+                custom_url: 'https://external.test/v1', custom_include_headers: 'Authorization: Bearer fixture-key',
+            }),
+        });
+        f.prepareSummary({ nativeRequest: true, coverage: true });
+        f.context.mainApi = scenario === 'text' ? 'kobold' : 'openai';
+        f.context.chatCompletionSettings = { openai_max_context: 20000, openai_max_tokens: 2000 };
+        if (shielded) f.context.chat.forEach(message => { message.mes += '记'.repeat(300); });
+        const counted = [], sent = [], fetch = f.sandbox.fetch;
+        let assemblies = 0;
+        f.context.getTokenCountAsync = async text => {
+            counted.push(text);
+            assert.ok(!text.includes('长预设'), 'the configured text tokenizer never sees assembled presets');
+            return text.length;
+        };
+        f.context.countForTest = async messages => {
+            const text = messages.map(message => message.content).join('\n');
+            counted.push(text);
+            if (scenario === 'tokenizer error' && text.includes('长预设')) throw new Error('计数失败');
+            return text.length;
+        };
+        f.sandbox.fetch = async (url, init) => {
+            if (!url.includes('/generate')) return fetch(url, init);
+            sent.push(JSON.parse(init.body));
+            return new Response(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '完整总结' } }] }));
+        };
+        f.context.generate = async () => {
+            assemblies++;
+            f.api.onGenerationAfterCommands('quiet', {}, false);
+            const core = f.context.chat.map((message, index) => ({ ...message, index }));
+            f.interceptor(core, 18000, () => assert.fail('unexpected abort'), 'quiet');
+            const messages = [{ role: 'system', content: '长预设'.repeat(1800) },
+                ...core.slice(scenario === 'missing floor' ? 1 : 0).map(message => ({
+                    role: message.is_user ? 'user' : 'assistant', content: message.mes,
+                }))];
+            const text = scenario === 'text';
+            const payload = text ? { prompt: messages.map(message => message.content).join('\n') }
+                : { type: 'quiet', model: 'mock', messages };
+            if (text) {
+                await f.context.eventSource.emit('after-data', payload, false);
+                f.api.onFinalPromptData(payload, false);
+            } else {
+                await f.context.eventSource.emit('prompt-ready', { chat: messages, dryRun: false });
+                f.api.onMainApiRequest(payload);
+            }
+            const url = text ? '/api/backends/kobold/generate' : '/api/backends/chat-completions/generate';
+            const response = await f.sandbox.fetch(url, { body: JSON.stringify(payload) });
+            return (await response.json()).choices[0].message.content;
+        };
+        const completed = await f.api.runLargeSummary({ manual: true });
+        assert.ok(counted.every(text => !/fixture-key|secondary\.test|external\.test/.test(text)));
+        if (scenario === 'missing floor' || scenario === 'tokenizer error') {
+            assert.notEqual(completed, true);
+            assert.equal(sent.length, 0);
+            assert.equal(assemblies, 1, 'coverage and tokenizer errors never trigger a fallback');
+            assert.deepEqual(f.executed, []);
+            if (scenario === 'missing floor') assert.ok(counted.every(text => !text.includes('长预设')));
+            else assert.match(f.controls.get('.als-status').textContent, /计数失败/);
+            return;
+        }
+        assert.equal(completed, true, f.controls.get('.als-status').textContent);
+        if (shielded) assert.ok(sent.length > 1 && sent.every(payload => payload.tools?.length));
+        else {
+            assert.equal(assemblies, 2, 'one rejected assembly and one independent source batch');
+            assert.equal(sent.length, 1, 'only one model call');
+        }
+        for (const payload of sent) {
+            const text = payload.prompt ?? payload.messages.map(message => message.content ?? '').join('\n\n');
+            assert.doesNotMatch(text, /长预设/);
+            assert.ok(text.length <= (apiMode === 'external' ? 2500 : 4000));
+        }
+        assert.match(bookEntry(f).content, /完整总结/);
+    });
+}
+
+test('new external input budget invalidates unfinished generation but can be restored without changing providers', async () => {
+    const f = await fixture({ apiMode: 'external', autoEnabled: false });
+    f.prepareSummary();
+    let maxInputTokens = 20000;
+    f.sandbox.window.MeowLargeSummary.setExternalRoute({
+        id: 'demo', label: '测试线路', resolve: async () => ({
+            chat_completion_source: 'custom', model: 'demo', max_input_tokens: maxInputTokens,
+        }),
+    });
+    f.api.evaluate(`__fixtures.calls = 0; requestMainApiSummary = async () => {
+        if (++__fixtures.calls === 1) throw new Error('offline');
+        return '恢复成功';
+    }`);
+    await f.api.runLargeSummary({ manual: true });
+    assert.equal(f.sandbox.__fixtures.calls, 1);
+    maxInputTokens = 13000;
+    assert.notEqual(await f.api.evaluate('resumeSummaryJob()'), true);
+    assert.match(f.controls.get('.als-status').textContent, /输入预算/);
+    assert.equal(f.sandbox.__fixtures.calls, 1);
+    maxInputTokens = 20000;
+    assert.equal(await f.api.evaluate('resumeSummaryJob()'), true);
+    assert.equal(f.sandbox.__fixtures.calls, 2);
+});
+
+for (const [rounds, lengths, expected] of [[1, [900], 900], [5, [900, 800, 810], 800], [6, [900, 850, 800, 490], 490]]) {
+    test(`compression allows ${rounds} rounds and keeps the shortest result when progress stops`, async () => {
+        const f = await fixture({ autoEnabled: false, compressTarget: 500 });
+        f.prepareSummary();
+        await f.api.runLargeSummary({ manual: true });
+        f.context.getTokenCountAsync = async text => text.length;
+        f.sandbox.__fixtures.lengths = [...lengths];
+        f.api.evaluate(`requestMainApiSummary = async () => {
+            const length = __fixtures.lengths.shift();
+            if (!length) throw new Error('unexpected extra compression attempt');
+            return 'x'.repeat(length);
+        }`);
+        assert.equal(await f.api.runLargeSummary({ operation: 'compress', compressRounds: rounds }), true);
+        assert.equal(f.sandbox.__fixtures.lengths.length, 0);
+        assert.equal(bookEntry(f).content.length, expected);
+        assert.equal(f.api.state().settings.compressRounds, 3);
+        if (rounds === 5) assert.match(f.controls.get('.als-status').textContent, /提前停止/);
+    });
+}
+
+test('no-hide manual summary tracks 100 visible messages, skips repeats and undoes a later update without changing visibility', async () => {
+    const f = await fixture({ autoEnabled: false, keepRecent: 12 });
+    f.prepareSummary();
+    f.context.chat = Array.from({ length: 100 }, (_, i) => ({ ...f.context.chat[i % 2], mes: '楼层 ' + i }));
+    const original = structuredClone(f.context.chat);
+    const c = overviewControls(f);
+    f.controls.set('.als-once-visibility', { value: 'keep' });
+    f.controls.set('.als-next-action', { dataset: {} });
+    f.controls.set('.als-undo-restore', {});
+    f.api.evaluate(`integrationReady = true;
+        __fixtures.calls = 0;
+        requestMainApiSummary = async () => '第' + (++__fixtures.calls) + '次记忆';
+        syncActionState();`);
+    assert.equal(c('.als-hide-count').textContent, '0 条');
+    assert.equal(c('.als-keep-count').textContent, '100 条');
+    assert.equal(await f.api.runLargeSummary({ manual: true, hideAfter: false }), true);
+    const first = bookEntry(f);
+    const meta = first.extensions.auto_large_summary;
+    assert.equal(meta.sourceEnd, 99);
+    assert.equal(meta.coveredTo, -1);
+    assert.equal(meta.lastOperation.phase, 'complete');
+    assert.equal(meta.lastOperation.result.keptVisible, 100);
+    assert.equal(meta.lastOperation.result.newHidden, 0);
+    assert.equal(f.context.chatMetadata.auto_large_summary.sourceEnd, 99);
+    assert.deepEqual(f.context.chat, original);
+    assert.equal(c('.als-next-action').dataset.action, 'view-current');
+    assert.equal(c('.als-undo-restore').hidden, false);
+
+    const writes = f.writes.length;
+    assert.notEqual(await f.api.runLargeSummary({ manual: true }), true);
+    assert.equal(f.writes.length, writes);
+    assert.equal(f.sandbox.__fixtures.calls, 1);
+    f.context.chat.push({ ...original[0], mes: '新消息' });
+    const updated = structuredClone(f.context.chat);
+    assert.equal(await f.sandbox.window.MeowLargeSummary.runManual({ hideAfter: false }), true);
+    assert.equal(f.sandbox.__fixtures.calls, 2);
+    assert.equal(bookEntry(f).extensions.auto_large_summary.sourceEnd, 100);
+    assert.match(bookEntry(f).content, /第2次记忆/);
+    await f.api.evaluate('recoverLatestSummary("undo-restore")');
+    const restored = bookEntry(f);
+    assert.equal(restored.content, first.content);
+    assert.equal(restored.extensions.auto_large_summary.sourceEnd, 99);
+    assert.equal(restored.extensions.auto_large_summary.records.at(-1).undone, true);
+    assert.equal(f.context.chatMetadata.auto_large_summary.sourceEnd, 99);
+    assert.deepEqual(f.context.chat, updated);
+    assert.deepEqual(f.executed, []);
+    assert.equal(f.sandbox.__fixtures.calls, 2);
+});
+
+test('home and integration pause generation and offer the chat backup when the world book disappears', async () => {
+    const { f } = await summarizedChat();
+    const c = overviewControls(f);
+    f.controls.set('.als-next-action', { dataset: {} });
+    f.api.evaluate(`integrationReady = true; __fixtures.calls = 0;
+        requestMainApiSummary = async () => { __fixtures.calls++; return 'unexpected'; };`);
+    await f.deleteBook();
+    assert.equal(f.send(), true);
+    const writes = f.writes.length;
+    f.api.evaluate('syncActionState()');
+    const api = f.sandbox.window.MeowLargeSummary;
+    assert.equal(c('.als-next-action').dataset.action, 'restore-backup');
+    assert.equal(c('.als-next-action').disabled, false);
+    assert.equal(c('.als-run').hidden, true);
+    assert.equal(api.getState().paused, true);
+    assert.match(api.getState().message, /世界书.*丢失/);
+    assert.equal(await api.runManual(), false);
+    assert.equal(f.writes.length, writes);
+    assert.equal(f.sandbox.__fixtures.calls, 0);
+});
+
+test('home offers an offline save after a failed write is checked and keeps the no-hide choice', async () => {
+    const f = await fixture({ apiMode: 'external' });
+    f.prepareSummary();
+    const c = overviewControls(f);
+    f.controls.set('.als-next-action', { dataset: {} });
+    f.controls.set('.als-resume', {});
+    f.api.evaluate(`integrationReady = true; __fixtures.calls = 0;
+        requestMainApiSummary = async () => { __fixtures.calls++; return '离线待保存正文'; };`);
+    const api = f.sandbox.window.MeowLargeSummary;
+    api.setExternalRoute({ id: 'test', label: 'test', resolve: async () => ({ chat_completion_source: 'custom', model: 'test' }) });
+    const save = f.context.saveWorldInfo;
+    f.context.saveWorldInfo = async () => { throw new Error('write failed'); };
+    assert.equal(await api.runManual({ hideAfter: false }), false);
+    api.setExternalRoute(null);
+    assert.equal(c('.als-next-action').dataset.action, 'book-check');
+    assert.match(api.getState().message, /确认|核对/);
+    f.context.saveWorldInfo = save;
+    f.api.evaluate('reconcileArchiveMetadata(getContext().chatMetadata.auto_large_summary, null); syncActionState()');
+    assert.equal(c('.als-next-action').dataset.action, 'resume');
+    assert.equal(c('.als-next-action').disabled, false);
+    assert.match(c('.als-next-action').textContent, /保存/);
+    assert.equal(api.getState().paused, true);
+    assert.equal(await f.api.evaluate('resumeSummaryJob()'), true);
+    assert.equal(bookEntry(f).content, '离线待保存正文');
+    assert.deepEqual(f.executed, []);
+    assert.equal(f.sandbox.__fixtures.calls, 1);
+});
+
+test('hide covered originals uses only visible verified floors, never a provider, and remains reversible', async () => {
+    const f = await fixture({ autoEnabled: false, keepRecent: 100, hideAfter: false });
+    f.prepareSummary();
+    f.context.chat = Array.from({ length: 100 }, (_, i) => ({ ...f.context.chat[i % 2], mes: '楼层 ' + i }));
+    f.context.chat[5].is_system = true;
+    f.controls.set('.als-hide-covered', {});
+    f.api.evaluate(`integrationReady = true; __fixtures.calls = 0;
+        requestMainApiSummary = async () => '第' + (++__fixtures.calls) + '次记忆';`);
+    assert.equal(await f.sandbox.window.MeowLargeSummary.runManual(), true);
+    assert.equal(f.controls.get('.als-hide-covered').hidden, true);
+    f.api.evaluate("settings.keepRecent = 8; settings.apiMode = 'external'; syncActionState()");
+    assert.equal(f.controls.get('.als-hide-covered').hidden, false);
+    await f.api.evaluate('recoverLatestSummary("hide-covered")');
+    assert.deepEqual(f.executed, ['/hide 0-4', '/hide 6-91']);
+    assert.equal(f.context.chatMetadata.auto_large_summary.lastSummarizedThrough, 91);
+    const meta = bookEntry(f).extensions.auto_large_summary;
+    assert.equal(meta.coveredTo, 91);
+    assert.equal(meta.records.at(-1).coveredTo, 91);
+    assert.equal(meta.sourceEnd, 99);
+    assert.equal(meta.lastOperation.result.newHidden, 91);
+    assert.equal(f.context.chat.filter(m => !m.is_system).length, 8);
+    f.context.chat.push(...Array.from({ length: 15 }, (_, i) => ({ mes: '追加' + i })));
+    await f.api.evaluate('recoverLatestSummary("hide-covered")');
+    assert.equal(f.executed.at(-1), '/hide 92-99');
+    assert.equal(f.context.chat.filter(m => !m.is_system).length, 15);
+    await f.api.evaluate('recoverLatestSummary("undo-restore")');
+    assert.deepEqual(f.context.chat.flatMap((m, i) => m.is_system ? [i] : []), [5]);
+    assert.equal(f.sandbox.__fixtures.calls, 1);
+});
+
+test('keep visible after partial hide restores only this operation and ends the pending retry', async () => {
+    const f = await fixture({ autoEnabled: false });
+    f.prepareSummary();
+    f.context.chat[2].is_system = true;
+    const execute = f.context.executeSlashCommandsWithOptions.bind(f.context);
+    f.context.executeSlashCommandsWithOptions = async () => {
+        await execute('/hide 0-4');
+        throw new Error('partial');
+    };
+    f.controls.set('.als-keep-visible', {});
+    f.controls.set('.als-next-action', { dataset: {} });
+    await f.api.runLargeSummary({ manual: true });
+    assert.equal(f.controls.get('.als-keep-visible').hidden, false);
+    f.context.executeSlashCommandsWithOptions = execute;
+    await f.api.evaluate('recoverLatestSummary("keep-visible")');
+    assert.deepEqual(f.executed, ['/hide 0-4', '/unhide 0-1', '/unhide 3-4']);
+    const meta = bookEntry(f).extensions.auto_large_summary;
+    assert.equal(meta.lastOperation.phase, 'complete');
+    assert.equal(meta.lastOperation.changes.length, 0);
+    assert.equal(meta.coveredTo, -1);
+    assert.equal(f.controls.get('.als-next-action').dataset.action, 'view-current');
+    assert.equal(f.controls.get('.als-keep-visible').hidden, true);
+    await f.api.evaluate('recoverLatestSummary("retry")');
+    assert.equal(f.executed.length, 3);
+});
+
+for (const cause of ['swipe', 'epoch', 'edited book', 'cancel', 'injection']) {
+    test('hide covered originals stops before changing visibility on ' + cause, async () => {
+        const f = await fixture({ autoEnabled: false });
+        f.prepareSummary();
+        assert.equal(await f.api.runLargeSummary({ manual: true, hideAfter: false }), true);
+        if (cause === 'edited book') {
+            const data = structuredClone(f.writes.at(-1).data);
+            data.entries[0].content = '用户手动更新的正文';
+            await f.context.saveWorldInfo(f.api.state().settings.worldBookName, data);
+        }
+        const writes = f.writes.length;
+        if (cause === 'swipe') f.context.chat[4].swipe_id = 3;
+        if (cause === 'epoch') f.context.chatMetadata.auto_large_summary.visibilityEpoch = 'changed';
+        if (cause === 'cancel') f.sandbox.window.confirm = () => false;
+        if (cause === 'injection') f.api.evaluate("verifySummaryInjection = async () => { throw new Error('missing'); }");
+        await f.api.evaluate('recoverLatestSummary("hide-covered")');
+        assert.deepEqual(f.executed, []);
+        if (cause === 'injection') assert.equal(bookEntry(f).extensions.auto_large_summary.lastOperation.phase, 'saved');
+        else assert.equal(f.writes.length, writes);
+    });
+}
+
+test('resume stops when preparing the archive confirms a compact job already committed before reload', async () => {
+    const storage = new Map();
+    const f = await fixture({}, storage);
+    f.prepareSummary();
+    assert.equal(await f.api.runLargeSummary({ manual: true }), true);
+    const previousMetadata = structuredClone(f.context.chatMetadata);
+    const save = f.context.saveWorldInfo;
+    f.context.saveWorldInfo = async (...args) => {
+        await save(...args);
+        throw new Error('response lost after commit');
+    };
+    f.api.evaluate('requestMainApiSummary = async () => "已保存的合并正文"');
+    await f.api.runLargeSummary({ operation: 'compact' });
+    const job = f.api.evaluate('summaryJob("archive-a")');
+    assert.equal(job.result, '已保存的合并正文');
+    assert.equal(bookEntry(f).extensions.auto_large_summary.lastOperation.jobId, job.id);
+
+    // The browser restored the old chat metadata. Resume races the initial
+    // world-book check, so keep the real prepareArchiveEntries on this pass.
+    const g = await fixture({}, storage);
+    g.context.chatMetadata = previousMetadata;
+    g.context.chat = structuredClone(f.context.chat);
+    await g.context.saveWorldInfo(g.api.state().settings.worldBookName, f.sandbox.__fixtures.book());
+    g.api.evaluate(`ensureWorldBook = async () => __fixtures.book();
+        activateWorldBook = async () => {};
+        updateWorldBookStatus = async () => {};
+        renderDirectory = async () => {};
+        waitForCurrentGeneration = async () => true;
+        __fixtures.calls = 0;
+        requestMainApiSummary = async () => { __fixtures.calls++; return '不应覆盖已保存的合并正文'; };`);
+    await g.api.evaluate('resumeSummaryJob()');
+    assert.equal(g.sandbox.__fixtures.calls, 0);
+    assert.equal(g.api.evaluate('summaryJob("archive-a")'), null);
+    assert.equal(bookEntry(g).content, job.result);
+    assert.equal(bookEntry(g).extensions.auto_large_summary.round, 2);
+    assert.equal(g.context.chatMetadata.auto_large_summary.round, 2);
+    assert.deepEqual(g.executed, []);
+});
+
+test('identical merged text from an older round cannot confirm a new save or authorize hiding', async () => {
+    const f = await fixture({ mode: 'merged', keepRecent: 20, autoEnabled: false });
+    f.prepareSummary();
+    f.api.evaluate('requestMainApiSummary = async () => "两次相同的正文"');
+    assert.equal(await f.api.runLargeSummary({ manual: true, hideAfter: false }), true);
+    const first = bookEntry(f);
+    f.context.chat.push({ ...f.context.chat[0], mes: '新增原文' });
+    const visible = structuredClone(f.context.chat);
+    f.context.saveWorldInfo = async () => {}; // Host acknowledges the write but returns the old book.
+    assert.notEqual(await f.api.runLargeSummary({ manual: true, hideAfter: true }), true);
+    assert.deepEqual(f.executed, []);
+    assert.deepEqual(f.context.chat, visible);
+    assert.deepEqual(bookEntry(f), first);
+    assert.equal(f.context.chatMetadata.auto_large_summary.round, 1);
+    assert.equal(f.context.chatMetadata.auto_large_summary.sourceEnd, 29);
+    assert.equal(f.context.chatMetadata.auto_large_summary.pendingSummarySave, true);
+    assert.equal(f.api.evaluate('summaryJob("archive-a").result'), first.content);
+});
+
+test('an edit during route resolution cannot put another source into segmented progress or a later save', async () => {
+    const f = await fixture({ apiMode: 'external', keepRecent: 2 });
+    prepareLongSummary(f);
+    const original = f.context.chat[0].mes;
+    let resolutions = 0;
+    f.sandbox.window.MeowLargeSummary.setExternalRoute({
+        id: 'test', label: 'test',
+        resolve: async () => {
+            if (++resolutions === 1) {
+                f.context.chat[0].mes = '临时改写的原文';
+                f.api.evaluate('onChatContentChanged(0)');
+            }
+            return { chat_completion_source: 'custom', model: 'test', max_input_tokens: 12000 };
+        },
+    });
+    f.api.evaluate(`__fixtures.calls = 0; requestMainApiSummary = async (_, prompt) => {
+        __fixtures.calls++;
+        return prompt.includes('临时改写的原文') ? '临时改写的原文' : '原始剧情';
+    };`);
+    assert.notEqual(await f.api.runLargeSummary({ manual: true, hideAfter: false }), true);
+    assert.equal(resolutions, 1);
+    assert.equal(f.sandbox.__fixtures.calls, 0);
+    assert.equal(f.writes.length, 0);
+    assert.ok(!f.api.evaluate('summaryJob("archive-a")?.result'));
+    f.context.chat[0].mes = original;
+    f.api.evaluate('onChatContentChanged(0)');
+    const resumed = f.api.evaluate('summaryJob("archive-a")')
+        ? await f.api.evaluate('resumeSummaryJob()')
+        : await f.api.runLargeSummary({ manual: true, hideAfter: false });
+    assert.equal(resumed, true);
+    assert.ok(f.sandbox.__fixtures.calls > 1);
+    assert.match(bookEntry(f).content, /原始剧情/);
+    assert.doesNotMatch(bookEntry(f).content, /临时改写的原文/);
+    assert.deepEqual(f.executed, []);
+});
+
+for (const scenario of ['verified', 'different endpoint', 'different reference', 'cancel', 'save failed', 'pending task']) {
+    test('legacy secondary cleanup after a host-managed request — ' + scenario, async () => {
+        const f = await fixture({ apiMode: 'external', secondaryUrl: 'https://old.test/v1', secondaryKey: 'fixture-key',
+            secondaryModel: 'fixture-model', secondaryModels: ['fixture-model'] });
+        f.prepareSummary({ nativeRequest: true });
+        let reference = 'fixture-reference';
+        let calls = 0;
+        const fields = () => ({ chat_completion_source: 'custom', model: 'fixture-model', secret_id: reference,
+            custom_url: scenario === 'different endpoint' ? 'https://other.test/v1' : 'https://old.test/v1' });
+        f.sandbox.window.MeowLargeSummary.setExternalRoute({ id: 'host', label: 'fixture', resolve: async () => fields() });
+        const original = f.sandbox.fetch;
+        f.sandbox.fetch = async (url, init) => {
+            if (!url.includes('/generate')) return original(url, init);
+            calls++;
+            assert.doesNotMatch(init.body, /fixture-key/);
+            assert.equal(JSON.parse(init.body).secret_id, 'fixture-reference');
+            return Response.json({ choices: [{ finish_reason: 'stop', message: { content: '连接成功，生成完整记忆' } }] });
+        };
+        f.context.mainApi = 'openai';
+        f.context.generate = async () => {
+            f.api.onGenerationAfterCommands('quiet', {}, false);
+            const payload = { type: 'quiet', model: 'main-model', messages: [{ role: 'user', content: '资料' }] };
+            f.api.onMainApiRequest(payload);
+            const response = await f.sandbox.fetch('/api/backends/chat-completions/generate', { body: JSON.stringify(payload) });
+            return (await response.json()).choices[0].message.content;
+        };
+        assert.equal(await f.api.evaluate('clearVerifiedSecondary()'), false, 'registration alone is insufficient');
+        assert.equal(await f.api.runLargeSummary({ manual: true, hideAfter: false }), true);
+        assert.equal(f.api.state().settings.secondaryKey, 'fixture-key', 'generation does not delete the previous connection');
+        if (scenario === 'different reference') reference = 'changed';
+        if (scenario === 'cancel') f.sandbox.window.confirm = () => false;
+        if (scenario === 'save failed') f.sandbox.__fixtures.native.saveSettings = async () => { throw new Error('failed'); };
+        if (scenario === 'pending task') f.api.evaluate('summaryJobs.set("other-chat", {version:1})');
+        const verified = scenario === 'verified';
+        assert.equal(await f.api.evaluate('clearVerifiedSecondary()'), verified);
+        assert.equal(f.api.state().settings.secondaryKey, verified ? '' : 'fixture-key');
+        assert.equal(f.api.state().settings.secondaryUrl, verified ? '' : 'https://old.test/v1');
+        assert.equal(f.api.state().settings.apiMode, 'external');
+        assert.doesNotMatch(JSON.stringify(f.savedPreferences), /fixture-reference/);
+        assert.equal(calls, 1);
+    });
+}
+
+test('default keep-visible applies to automatic runs and a manual override lasts one round', async () => {
+    const f = await fixture({ autoEnabled: true, hideAfter: false, keepRecent: 8 });
+    f.prepareSummary();
+    f.api.evaluate('integrationReady = true');
+    assert.equal(await f.api.runLargeSummary(), true);
+    assert.equal(bookEntry(f).extensions.auto_large_summary.sourceEnd, 29);
+    assert.deepEqual(f.executed, []);
+    f.context.chat.push({ mes: '新的剧情' });
+    const api = f.sandbox.window.MeowLargeSummary;
+    assert.equal(await api.runManual({ mode: 'merged', hideAfter: true }), true);
+    assert.deepEqual(f.executed, ['/hide 0-22']);
+    assert.equal(f.api.state().settings.hideAfter, false);
+    f.context.chat.push({ mes: '再添一条' });
+    assert.equal(await api.runManual(), true);
+    assert.deepEqual(f.executed, ['/hide 0-22']);
+    assert.equal(bookEntry(f).extensions.auto_large_summary.coveredTo, 22);
+    assert.equal(bookEntry(f).extensions.auto_large_summary.sourceEnd, 31);
+    await assert.rejects(api.runManual({ hideAfter: 'false' }), /布尔/);
+});
+
+test('a small positive batch budget is respected while migrating a legacy custom cap keeps its original floor', async () => {
+    const f = await fixture({ batchInputTokens: 2048 });
+    assert.equal(f.api.evaluate('summaryInputBudget(48000)'), 2048);
+    f.api.evaluate('settingsDraft.batchInputTokens = 1800; scheduleChatSync = async () => {};');
+    await f.api.saveSettingsDraft();
+    assert.equal(f.savedPreferences.at(-1).auto_large_summary.batchInputTokens, 1800);
+    const g = await fixture({ inputCap: 'custom', inputCapTokens: 2048 });
+    assert.equal(g.api.evaluate('summaryInputBudget(48000)'), 4000);
+});
+
+test('sparse saved originals can be hidden without spanning missing or pre-hidden messages', async () => {
+    const f = await fixture({ keepRecent: 2 });
+    f.prepareSummary();
+    const chat = new Array(12);
+    chat[0] = { mes: '开头' };
+    chat[3] = { mes: '手动隐藏的内容', is_system: true };
+    chat[4] = { mes: '中间' };
+    chat[8] = { mes: '尾声' };
+    chat[11] = { mes: '结尾' };
+    f.context.chat = chat;
+    assert.equal(await f.api.runLargeSummary({ manual: true, hideAfter: false }), true);
+    await f.api.evaluate('recoverLatestSummary("hide-covered")');
+    assert.deepEqual(f.executed, ['/hide 0-0', '/hide 4-4']);
+    await f.api.evaluate('recoverLatestSummary("restore")');
+    assert.deepEqual(f.executed.slice(2), ['/unhide 0-0', '/unhide 4-4']);
+    assert.equal(chat[3].is_system, true);
+    assert.equal(6 in chat, false);
 });

@@ -1,6 +1,16 @@
 import { textDigest } from './summary-model.js';
 
+// Only this pre-send error is safe to recover by changing the prompt. A
+// provider error, interruption or failed coverage check must never retry.
+export class SummaryInputOverflow extends Error {}
+
 const JOB_STORAGE_PREFIX = 'meow-large-summary-job-v1:';
+
+// A compression job also keeps intermediate results between rounds. Only a
+// finished measurement means the final version is ready to write.
+export function isSaveOnlyJob(job) {
+    return Boolean(job?.version === 2 && job.result && (job.operation !== 'compress' || job.compression));
+}
 
 // Host prompt caches, UI preferences and object property order change on reload.
 // Only stable generation choices belong in the resumable task's signature.
@@ -13,6 +23,91 @@ export function summaryConnectionSignature(context) {
         context.name1, context.name2, context.powerUserSettings?.reasoning?.prefix, context.powerUserSettings?.reasoning?.suffix]));
 }
 
+const jobDigest = value => textDigest(JSON.stringify(value));
+const SOURCE_GROUP_SIZE = 64;
+
+// Completed jobs skip prompt generation, so guard their original operation
+// and write mode independently of the user's current settings.
+function summaryJobDigest(job) {
+    return jobDigest([job.archiveId, job.sourceEnd, job.operation, job.mode, job.promptStyle, job.modeOverride,
+        job.promptOverride, job.fromOriginals, job.compressTarget, job.compressRounds, job.inputs, job.generation]);
+}
+
+// Compare source and write destination even when no more model calls are
+// necessary. Reuse the snapshot's fingerprints, keeping chat text out of storage.
+export function verifySummaryInputs(job, snapshot, bookName, beforeRevision) {
+    const book = jobDigest([bookName, beforeRevision]);
+    const groups = [];
+    const previous = job?.version === 2 ? job.inputs : null;
+    if (previous && previous.book !== book) {
+        throw new Error('世界书名称或这份总结已改变。请核对现有记忆，旧进度仍保留，不会覆盖当前正文。');
+    }
+    for (let start = 0; start < snapshot.length; start += SOURCE_GROUP_SIZE) {
+        const group = snapshot.slice(start, start + SOURCE_GROUP_SIZE);
+        const text = jobDigest(group.map(item => [item.empty, item.fingerprint]));
+        const visibility = jobDigest(group.map(item => item.is_system));
+        const saved = previous?.groups[groups.length];
+        if (previous && (saved?.text !== text || saved.visibility !== visibility)) {
+            const reason = saved?.text !== text ? '原文或候选回复' : '楼层显隐';
+            throw new Error(`第 ${start}–${start + group.length - 1} 层的${reason}已改变。还原后可继续，也可导出草稿并放弃旧进度。`);
+        }
+        groups.push({ text, visibility });
+    }
+    if (previous && previous.groups.length !== groups.length) throw new Error('原文范围已改变，旧进度仍保留。');
+    return { book, groups };
+}
+
+function externalGenerationFields(resolvedRoute) {
+    if (!resolvedRoute) return [];
+    const { route, fields } = resolvedRoute;
+    return [route.id, fields.chat_completion_source, fields.model, fields.custom_url, fields.reverse_proxy,
+        fields.vertexai_region, fields.zai_endpoint, fields.siliconflow_endpoint, fields.minimax_endpoint,
+        fields.custom_prompt_post_processing, fields.max_tokens, fields.temperature];
+}
+
+// v1 stored just one digest. Reproduce the original field order, including
+// keepRecent and otherwise unused connection settings, for existing jobs only.
+export function verifyLegacyJob(job, context, settings, { sourceDigest, snapshot, beforeRevision, operation,
+    mode, prompt, keepRecent, compressTarget, capMode, capTokens, budgetMatches, resolvedRoute }) {
+    const signature = jobDigest([sourceDigest, snapshot.map(item => item.is_system), beforeRevision, operation,
+        mode, prompt, keepRecent, compressTarget, capMode, capTokens, settings.apiMode, settings.secondaryUrl,
+        settings.secondaryModel, settings.instructionPosition, settings.instructionDepth, settings.instructionRole,
+        settings.worldBookName, summaryConnectionSignature(context), ...externalGenerationFields(resolvedRoute)]);
+    if (!budgetMatches || job.signature !== signature) {
+        throw new Error('旧版进度与当前原文、世界书或运行设置不符。请还原当时的设置（含保留条数），或导出草稿并放弃旧进度。');
+    }
+}
+
+// Keep display preferences and post-save hiding out of the generation key.
+// Connection URLs and model settings are transient inputs to a digest only.
+export function prepareSummaryJob(job, context, settings, { id, archiveId, inputs, sourceEnd, operation, mode,
+    modeOverride, prompt, promptOverride, combineNewSegments, compressTarget, compressRounds, resolvedRoute, fromOriginals }) {
+    const secondary = settings.apiMode === 'secondary';
+    const generation = {
+        template: jobDigest([operation, mode, settings.promptStyle, prompt, combineNewSegments, fromOriginals,
+            settings.instructionPosition, settings.instructionDepth, settings.instructionRole]),
+        connection: jobDigest([settings.apiMode, summaryConnectionSignature(context),
+            secondary && settings.secondaryUrl, secondary && settings.secondaryModel,
+            settings.geminiShieldInput, settings.geminiShieldOutput, ...externalGenerationFields(resolvedRoute)]),
+        budget: jobDigest([settings.batchInputTokens, settings.batchBudgetMode, resolvedRoute?.maxInputTokens,
+            secondary && settings.secondaryMaxTokens, compressTarget, compressRounds]),
+    };
+    if (job) {
+        const changed = [
+            ['template', '总结方式、模板或展开后的提示词'],
+            ['connection', '模型、线路或生成参数'],
+            ['budget', '输入预算、输出上限或压缩参数'],
+        ].filter(([key]) => generation[key] !== job.generation[key]).map(([, label]) => label);
+        if (changed.length) throw new Error(`${changed.join('，以及')}已改变。还原后可继续，也可导出草稿并放弃旧进度。`);
+        return job;
+    }
+    const prepared = { version: 2, id, archiveId, inputs, generation, sourceEnd,
+        operation, mode, promptStyle: settings.promptStyle, modeOverride, promptOverride, compressTarget, compressRounds,
+        fromOriginals, steps: [], result: null };
+    prepared.signature = summaryJobDigest(prepared);
+    return prepared;
+}
+
 export function createSummaryJobStore(storage = () => globalThis.localStorage) {
     const key = id => JOB_STORAGE_PREFIX + encodeURIComponent(id);
     return {
@@ -20,13 +115,25 @@ export function createSummaryJobStore(storage = () => globalThis.localStorage) {
             const raw = storage().getItem(key(id));
             if (raw === null) return null;
             const job = JSON.parse(raw);
-            if (job?.version !== 1 || job.archiveId !== id || typeof job.id !== 'string'
+            if (![1, 2].includes(job?.version) || job.archiveId !== id || typeof job.id !== 'string'
                 || typeof job.signature !== 'string' || !Number.isInteger(job.sourceEnd) || job.sourceEnd < -1
                 || !['summary', 'compact', 'compress', 'rebuild'].includes(job.operation)
                 || ![null, 'incremental', 'merged'].includes(job.modeOverride)
                 || !Array.isArray(job.steps) || job.steps.some(step => typeof step?.key !== 'string' || typeof step?.text !== 'string')
-                || (job.result !== null && typeof job.result !== 'string')) throw new Error('总结进度无法读取，请放弃此进度后重试。');
+                || (job.result !== null && typeof job.result !== 'string')
+                || (job.version === 2 && (!Array.isArray(job.inputs?.groups)
+                    || typeof job.inputs?.book !== 'string' || !job.generation
+                    || job.signature !== summaryJobDigest(job)
+                    || !['incremental', 'merged'].includes(job.mode) || typeof job.promptStyle !== 'string'
+                    || typeof job.hideAfter !== 'boolean'))) throw new Error('总结进度无法读取，请放弃此进度后重试。');
             return job;
+        },
+        hasPending() {
+            const target = storage();
+            for (let i = 0; i < target.length; i++) {
+                if (target.key(i)?.startsWith(JOB_STORAGE_PREFIX)) return true;
+            }
+            return false;
         },
         write(job) { storage().setItem(key(job.archiveId), JSON.stringify(job)); },
         remove(id) {
@@ -153,19 +260,19 @@ export async function splitSummarySources(sources, fits, check = () => {}) {
 // Cache only complete, validated responses. Partial streams stay in the existing
 // draft store. Retrying save or a later segment never regenerates earlier steps.
 export async function generateSummaryJob({ job, sources, background = '', merge, combineNewSegments = false, promptFor, count,
-    budget, generate, nativeGenerate, save, check = () => {}, progress = () => {} }) {
+    budget, nativeBudget = budget, nativePrompt = null, generate, nativeGenerate, save, check = () => {}, progress = () => {} }) {
     if (job.result) return job.result;
     const counts = new Map();
-    const fits = async (text, merging = false) => {
+    const fitsPrompt = async (prompt, limit) => {
         check();
-        const prompt = promptFor(text, merging);
         const key = textDigest(prompt);
         const tokens = counts.has(key) ? counts.get(key) : await count(prompt);
         counts.set(key, tokens);
         check();
         if (!Number.isFinite(tokens) || tokens < 0) throw new Error('无法计算分段输入长度，请检查 tokenizer。');
-        return tokens <= budget;
+        return tokens <= limit;
     };
+    const fits = (text, merging = false) => fitsPrompt(promptFor(text, merging), budget);
     const complete = async (prompt, label, native = false) => {
         check();
         const key = textDigest(`${native ? 'native' : 'source'}\n${prompt}`);
@@ -182,13 +289,27 @@ export async function generateSummaryJob({ job, sources, background = '', merge,
     // Avoid tokenizer calls on small ordinary summaries. UTF-8 byte length is
     // bounded by three bytes per UTF-16 code unit (including surrogate pairs).
     let useNative = false;
-    if (nativeGenerate) {
+    if (nativeGenerate && nativePrompt !== null) {
+        // Dedicated source requests already know the exact prompt, including
+        // any checkpoint or compression instructions.
+        useNative = nativePrompt.length * 3 <= nativeBudget || await fitsPrompt(nativePrompt, nativeBudget);
+    } else if (nativeGenerate) {
         const all = sources.map(source => `【${source.label}】\n${source.text}`).join('\n\n');
-        useNative = (all.length + background.length + promptFor('').length) * 3 <= budget || await fits(background + '\n\n' + all);
+        useNative = (all.length + background.length + promptFor('').length) * 3 <= nativeBudget
+            || await fitsPrompt(promptFor(background + '\n\n' + all), nativeBudget);
     }
     if (useNative) {
-        job.result = await complete(job.signature, '生成总结', true);
-    } else {
+        try {
+            job.result = await complete(job.signature, '生成总结', true);
+        } catch (error) {
+            if (!(error instanceof SummaryInputOverflow) || nativePrompt !== null) throw error;
+            // Host presets and world info were larger than the source estimate.
+            // No request left the client. Switch once to the normal source path.
+            check();
+            useNative = false;
+        }
+    }
+    if (!useNative) {
         // Jobs saved before packed batching must reproduce their original
         // prompts so completed source and merge steps can still be reused.
         if (!job.segmented) {

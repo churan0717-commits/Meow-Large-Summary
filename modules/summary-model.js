@@ -158,10 +158,19 @@ export function visibilityChanges(chat, end) {
 // Automatic runs need older work. Manual runs can also save a short chat
 // without hiding anything. Never offer the same short range twice.
 export function summaryScope(chat, keep, cursor = -1, pendingHideEnd = -1, manualSourceEnd = null) {
+    const { range, coveredTo, hideEnd, hiddenCount, pendingCount, keptCount, recentCount } =
+        measureScope(chat, keep, cursor, pendingHideEnd, manualSourceEnd);
+    return { range, coveredTo, hideEnd, hiddenCount, pendingCount, keptCount, recentCount };
+}
+
+function measureScope(chat, keep, cursor, pendingHideEnd, manualSourceEnd, since = null, through = chat.length - 1) {
     const keepRecent = Math.max(1, Math.floor(Number(keep) || 1));
     const coveredFrom = Math.max(0, cursor + 1);
     let coveredTo = -1;
     let messageCount = 0;
+    let added = 0;
+    let inRange = 0;
+    let visibleTail = false;
     let eligible = false;
     let hiddenCount = 0;
     let pendingCount = 0;
@@ -171,21 +180,57 @@ export function summaryScope(chat, keep, cursor = -1, pendingHideEnd = -1, manua
         const message = chat[index];
         if (message == null) continue;
         messageCount++;
-        if (messageCount === keepRecent + 1) coveredTo = index;
+        if (index <= through && ++inRange === keepRecent + 1) coveredTo = index;
         if (message.is_system) { hiddenCount++; continue; }
         if (index <= pendingHideEnd) pendingCount++;
         if (index <= coveredTo) candidateCount++;
-        if (!eligible && index >= coveredFrom && index <= coveredTo && String(message.mes ?? '').trim()) eligible = true;
+        const countNew = since !== null && index > since;
+        const checkOld = !eligible && index >= coveredFrom && index <= coveredTo;
+        const checkTail = !visibleTail && cursor < 0 && Number.isInteger(manualSourceEnd) && index > manualSourceEnd;
+        if ((countNew || checkOld || checkTail) && String(message.mes ?? '').trim()) {
+            if (countNew) added++;
+            if (checkOld) eligible = true;
+            if (checkTail) visibleTail = true;
+        }
     }
     // A copied chat may have only a visible tail after the user skips hidden
     // originals. It has the same manual option as an entirely short chat.
-    const visibleTail = cursor < 0 && !candidateCount && Number.isInteger(manualSourceEnd)
-        && chat.some((message, index) => index > manualSourceEnd && message && !message.is_system && String(message.mes ?? '').trim());
+    visibleTail = visibleTail && !candidateCount;
     const range = eligible || visibleTail ? { coveredFrom, coveredTo: visibleTail ? -1 : coveredTo, keepRecent } : null;
     const hideEnd = Math.max(pendingHideEnd, range?.coveredTo ?? -1);
     if (hideEnd > pendingHideEnd) pendingCount = candidateCount;
     return { range, coveredTo, hideEnd, hiddenCount, pendingCount, keptCount: messageCount - hiddenCount - pendingCount,
-        recentCount: Math.min(messageCount, keepRecent) };
+        recentCount: Math.min(inRange, keepRecent), added, candidateCount, total: messageCount };
+}
+
+// sourceEnd is the last floor read. coveredTo is only the hide boundary.
+// Older archives without provenance keep their previous cursor semantics.
+export function planSummaryScope(chat, keep, archive, { manual = false, job, pendingHideEnd = -1, hideAfter = true, rebuild = false } = {}) {
+    const resuming = Number.isInteger(job?.hideEnd);
+    const cursor = archive?.lastSummarizedThrough ?? -1;
+    const end = archive?.sourceDigest && Number.isInteger(archive.sourceEnd) ? archive.sourceEnd : null;
+    const since = resuming ? null : end ?? (manual && !hideAfter ? cursor : null);
+    const scope = measureScope(chat, keep, resuming ? Number.MAX_SAFE_INTEGER : cursor, pendingHideEnd,
+        manual && !resuming ? end ?? -1 : null, since, resuming ? job.sourceEnd : undefined);
+    const { added, total } = scope;
+    if (resuming) {
+        const canHide = hideAfter && !['compact', 'compress'].includes(job.operation);
+        scope.hideEnd = canHide ? scope.coveredTo : -1;
+        scope.pendingCount = canHide ? scope.candidateCount : 0;
+    } else {
+        if (rebuild && total) {
+            scope.range = { coveredFrom: 0, coveredTo: scope.coveredTo, keepRecent: Math.max(1, Math.floor(Number(keep) || 1)) };
+        } else if (end !== null && !added && !archive.sourceChanged) {
+            scope.range = null;
+        } else if (manual && added && !scope.range && (end !== null || !hideAfter)) {
+            scope.range = { coveredFrom: (end ?? cursor) + 1, coveredTo: -1, keepRecent: Math.max(1, Math.floor(Number(keep) || 1)) };
+        }
+        scope.hideEnd = Math.max(pendingHideEnd, hideAfter ? scope.range?.coveredTo ?? -1 : -1);
+        if (scope.hideEnd < 0) scope.pendingCount = 0;
+        else if (rebuild) scope.pendingCount = scope.candidateCount;
+    }
+    scope.keptCount = total - scope.hiddenCount - scope.pendingCount;
+    return { ...scope, sourceEnd: end };
 }
 
 export function summaryResultText(operation, tokens) {
@@ -196,28 +241,80 @@ export function summaryResultText(operation, tokens) {
     if (operation.messagesRestored) return '本轮隐藏的消息已恢复。';
     if (operation.phase === 'saved') return '总结已保存，隐藏未完成；可在“恢复与撤销”中只重试隐藏。';
     const result = operation.result;
-    const parts = ['compact', 'compress'].includes(operation.operation) ? [`${operation.operation === 'compress' ? '压缩' : '仅合并'}已保存，消息可见状态保持原样`]
+    const parts = operation.hideAfter === false ? ['总结已保存，原文显隐保持不变']
+        : ['compact', 'compress'].includes(operation.operation) ? [`${operation.operation === 'compress' ? '压缩' : '仅合并'}已保存，消息可见状态保持原样`]
         : Number.isInteger(result?.newHidden) ? [`本次新隐藏 ${result.newHidden} 条`] : ['总结已保存，隐藏已完成'];
-    if (Number.isInteger(result?.keptVisible)) parts.push(`保留原文 ${result.keptVisible} 条`);
+    if (Number.isInteger(result?.keptVisible)) parts.push(operation.hideAfter === false ? `当前可见 ${result.keptVisible} 条` : `保留原文 ${result.keptVisible} 条`);
     if (Number.isFinite(tokens)) parts.push(`当前上下文 ${tokens.toLocaleString()} token`);
     return parts.join('，') + '。';
 }
 
-export function automaticStatus(settings, archive, journal, { hasChat, busy, hasWork, chatLength }) {
+// All entry points can evaluate this without scanning source text, reading a
+// world book or resolving a provider. Re-evaluate after refreshing the book.
+export function summaryPolicy({ settings, archive, journal, job, hasMemory, hasChat, chatLength,
+    routeMissing = false, routeFailed = false, saveOnly = false, hasPrompt = true, scope }) {
+    const review = memoryReview(archive, hasMemory);
+    const lost = Boolean(archive?.memoryLost);
+    const backup = lost && archive.memoryBackup?.archiveId === archive.archiveId;
+    const restoring = journal?.combinedRestorePending && !journal.messagesRestored;
+    const pendingHide = journal?.phase === 'saved' && !journal.messagesRestored && journal.hideEnd >= 0;
+    const canRestore = Boolean(!hasMemory && scope?.hiddenCount && !job && !archive?.pendingContinuation && !archive?.pendingSummarySave);
+    const unavailable = !settings?.enabled ? '请先启用插件。'
+        : !hasChat ? '请先打开一个角色卡的单人聊天存档。'
+        : lost ? '总结世界书丢失，请先在当前聊天选择恢复方式。'
+        : archive?.bookMovedFrom ? '正在核对新世界书，请刷新世界书状态。'
+        : archive?.pendingContinuation ? '接续记忆尚未写入，请刷新世界书状态。'
+        : archive?.pendingSummarySave ? '上次写入结果尚未确认，请先核对保存结果。'
+        : restoring ? '总结已撤销，请继续恢复本次原文。' : '';
+    const connection = routeMissing ? '外部线路未就绪，请注册线路或更换总结连接。'
+        : !hasPrompt ? '请填写总结提示词。' : '';
+    const manualBlock = unavailable || (saveOnly ? '' : connection);
+    const autoBlock = unavailable || (job ? '有未完成的任务，请继续或放弃进度。' : '')
+        || review?.reason || (pendingHide ? '总结已保存，隐藏未完成。' : '')
+        || connection || (routeFailed ? '外部线路未就绪，请手动重试。' : '')
+        || (archive?.coverageBlocked ? '未能核实输入，请手动重试。' : '');
+    const afterUndo = Number.isInteger(archive?.undoAtLength) && chatLength <= archive.undoAtLength;
+    const canCheck = Boolean(settings?.autoEnabled && !autoBlock && !afterUndo);
+    const paused = Boolean(autoBlock || afterUndo || archive?.summaryStillOverThreshold || archive?.autoTriggerArmed === false);
+    const toolBlock = manualBlock || (job ? '请先继续或放弃未完成的总结。' : '')
+        || review?.reason || (pendingHide ? '请先重试隐藏或保留原文。' : '');
+    const choose = (id, label, model = false, confirm = false) => ({ id, label, model, confirm });
+    const primary = backup ? choose('restore-backup', '从聊天存档恢复总结')
+        : lost && canRestore ? choose('restore-orphaned', '恢复隐藏的原文', false, true)
+        : lost ? choose('accept-loss', '不恢复，继续聊天', false, true)
+        : archive?.pendingContinuation ? choose('book-check', '重试导入总结')
+        : archive?.pendingSummarySave || archive?.bookMovedFrom ? choose('book-check', '确认上次操作结果')
+        : restoring ? choose('undo-restore', '继续恢复本次原文')
+        : job?.invalid ? choose('discard-progress', '放弃损坏的进度', false, true)
+        : job ? choose('resume', saveOnly ? '重试保存（不重新生成）' : job.operation === 'compress' ? '继续压缩' : '继续总结', !saveOnly)
+        : review ? choose('rebuild', review.action, true, true)
+        : pendingHide ? choose('retry-hide', '只重试隐藏（不重新生成）')
+        : canRestore && !scope.range ? choose('restore-orphaned', '恢复隐藏的原文', false, true)
+        : scope && !scope.range && hasMemory ? choose('view-current', '查看完整记忆')
+        : null;
+    return { primary, review, lost, backup, canRestore, pendingHide, restoring, unavailable, manualBlock,
+        autoBlock, toolBlock, canCheck, paused, canReview: !unavailable && !job,
+        canUseMemory: !toolBlock && hasMemory, canRun: Boolean(!toolBlock && scope?.range) };
+}
+
+export function automaticStatus(settings, archive, journal, { hasChat, busy, hasWork, chatLength, policy }) {
     if (!settings.enabled) return { label: '已停用', reason: '插件已关闭，不会自动总结。' };
     if (!hasChat) return { label: '等待聊天', reason: '请先打开单人聊天存档。' };
     if (busy) return { label: '处理中', reason: '当前操作结束后更新自动总结状态。' };
     if (archive?.pendingContinuation) return { label: '等待导入确认', reason: '接续总结尚未写入当前聊天的世界书条目，可重试导入。' };
-    const review = memoryReview(archive, archive?.round > 0);
-    if (review) return { label: review.title, reason: review.reason };
+    if (archive?.memoryLost || archive?.bookMovedFrom) return { label: '总结待恢复', reason: policy?.unavailable || '请先核对总结世界书。' };
     if (archive?.pendingSummarySave) return { label: '等待保存确认', reason: '请刷新世界书状态，确认上次总结是否已保存。' };
     if (journal?.combinedRestorePending && !journal.messagesRestored) return { label: '等待恢复原文', reason: '总结已撤销，请继续完成本次原文恢复。' };
-    if (journal?.phase === 'saved' && !journal.messagesRestored) return { label: '等待隐藏', reason: '总结已保存，请只重试隐藏，无需重新生成。' };
+    if (policy?.primary?.id === 'resume' || policy?.primary?.id === 'discard-progress') return { label: '有未完成的任务', reason: policy.autoBlock };
+    const review = policy?.review ?? memoryReview(archive, archive?.round > 0);
+    if (review) return { label: review.title, reason: review.reason };
+    if (journal?.phase === 'saved' && !journal.messagesRestored) return { label: '等待隐藏', reason: '总结已保存，可只重试隐藏或让原文保持可见。' };
     if (archive?.coverageBlocked) return { label: '输入检查未通过', reason: '自动总结已暂停。检查上下文和请求设置后可手动重试。' };
+    if (policy?.autoBlock) return { label: '自动已暂停', reason: policy.autoBlock };
     if (!settings.autoEnabled) return { label: '手动模式', reason: '自动总结已关闭，可以按需手动整理。' };
     if (Number.isInteger(archive?.undoAtLength) && chatLength <= archive.undoAtLength) return { label: '等待新消息', reason: '刚撤销的总结不会立即重做，新增消息后再检查。' };
     if (archive?.summaryStillOverThreshold) return { label: '自动已暂停', reason: '总结后仍超阈值，已暂停连续自动总结；可调整设置或仅合并已有总结。' };
-    if (!hasWork) return { label: '等待新消息', active: true, reason: '没有可处理的旧消息，继续对话后再检查。' };
+    if (!hasWork) return { label: '等待新消息', active: true, reason: '继续对话后再检查自动总结条件。' };
     const threshold = Number(settings.threshold);
     const count = archive?.lastPromptTokens;
     if (Number.isFinite(count) && count < threshold) {

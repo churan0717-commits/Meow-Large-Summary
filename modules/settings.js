@@ -243,14 +243,19 @@ export const DEFAULT_SETTINGS = Object.freeze({
     geminiShieldOutput: false,
     threshold: 100000,
     keepRecent: 8,
+    hideAfter: true,
     worldBookName: '喵喵大总结世界书',
     depth: 9999,
     mode: 'incremental',
     // 1.6.0 起新装默认 MoM 大总结；已有用户保存过的风格不变（见 getSettings）
     promptStyle: 'chronicle',
-    // 单次总结输入上限（都不超过主连接上限 × 70%）：
+    // Input and output are separate. Existing installations retain their
+    // numeric batch cap and the secondary connection's old output default.
+    batchBudgetMode: 'auto',
     batchInputTokens: 100000,
+    secondaryMaxTokens: 65536,
     compressTarget: 10000,
+    compressRounds: 3,
     instructionPosition: 'tail',
     instructionDepth: 0,
     instructionRole: 0,

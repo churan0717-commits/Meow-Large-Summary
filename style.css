@@ -94,6 +94,19 @@
 .als-overview { display: flex; flex-direction: column; gap: 10px; padding: 8px 2px 0; }
 #als-panel-overview { gap: 14px; }
 .als-home-state { display: grid; gap: 4px; }
+.als-home-chat, .als-run-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0; }
+.als-home-chat .als-go-settings { flex: none; }
+.als-home-chat .als-chat-title { min-width: 0; }
+.als-run-row > .als-primary { flex: 1 1 0; min-width: 0; white-space: normal; }
+.als-run-row .als-once-toggle { flex: none; min-height: 46px; }
+.als-run-row .als-once-toggle[aria-expanded="true"] { border-color: var(--als-bookmark); color: var(--als-ink); }
+.als-run-row:not(:has(> button:not([hidden]))) { display: none; }
+.als-once-options { display: grid; gap: 12px; border-block: 1px solid var(--als-rule); padding-block: 14px; }
+.als-once-options .als-field { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 12px; align-items: center; }
+.als-once-options select { min-width: 0; width: 100%; }
+.als-more .als-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); }
+.als-more .als-actions button { width: 100%; white-space: normal; min-height: 42px; }
+.als-more .als-recovery { border-block: 1px solid var(--als-rule); padding-block: 14px; }
 .als-settings .als-state-heading { display: flex; align-items: center; gap: 8px; font-size: 16px; }
 .als-auto-dot { width: 8px; height: 8px; flex: 0 0 auto; border-radius: 50%; background: var(--als-control-line); }
 .als-state-heading[data-auto-active="true"] .als-auto-dot { background: #4caf70; }

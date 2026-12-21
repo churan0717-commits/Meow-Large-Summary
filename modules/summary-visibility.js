@@ -1,5 +1,27 @@
 import { messageFingerprint } from './summary-model.js';
 
+// The source digest covers hidden text too. Only the visible ranges from
+// that same source revision prove which floors an earlier summary could read.
+// Compaction and branching keep the records but may replace the journal.
+export function previouslyReadFloors(meta, sourceEnd, sourceDigest) {
+    const floors = new Set();
+    if (!Number.isInteger(sourceEnd) || sourceEnd < 0 || !sourceDigest) return floors;
+    const matches = record => record && !record.undone && record.phase !== 'undone'
+        && ['summary', 'rebuild'].includes(record.operation)
+        && record.sourceEnd === sourceEnd && record.sourceDigest === sourceDigest && Array.isArray(record.visibleRanges);
+    const record = matches(meta?.lastOperation) ? meta.lastOperation
+        : Array.isArray(meta?.records) ? meta.records.findLast(matches) : null;
+    let previous = -1;
+    for (const range of record?.visibleRanges ?? []) {
+        if (!Array.isArray(range) || range.length !== 2) return new Set();
+        const [first, last] = range;
+        if (!Number.isInteger(first) || !Number.isInteger(last) || first <= previous || last < first || last > sourceEnd) return new Set();
+        for (let i = first; i <= last; i++) floors.add(i);
+        previous = last;
+    }
+    return floors;
+}
+
 // Rendering can count available floors without hashing the chat. Execution
 // separately verifies the source digest, entry revision and visibility epoch.
 export function coveredCandidates(chat, boundary, archive, meta) {
@@ -58,4 +80,24 @@ export function finishVisibility(meta, chat, keepVisible) {
     op.result = { newHidden: op.changes.length, keptVisible: chat.filter(message => message && !message.is_system).length };
     delete op.messagesRestored;
     delete op.extension;
+}
+
+// A user can finish an interrupted operation after changing message visibility
+// manually. Relinquish ownership of this operation's ranges without guessing
+// which messages were actually changed by the host.
+export function acceptCurrentVisibility(meta) {
+    const op = meta.lastOperation;
+    if (op.phase === 'saved') {
+        setBoundary(meta, op.extension?.previousEnd ?? op.previous.coveredTo ?? -1);
+        op.phase = 'complete';
+    } else if (op.phase !== 'undone' || !op.combinedRestorePending) {
+        throw new Error('本次显隐操作已经结束。');
+    }
+    op.visibilityAccepted = true;
+    op.changes = [];
+    op.hideEnd = -1;
+    delete op.combinedRestorePending;
+    delete op.visibleRanges;
+    delete op.extension;
+    delete op.result;
 }

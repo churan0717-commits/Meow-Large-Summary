@@ -5830,3 +5830,175 @@ test('sparse saved originals can be hidden without spanning missing or pre-hidde
     assert.equal(chat[3].is_system, true);
     assert.equal(6 in chat, false);
 });
+
+for (const scenario of ['failed hide', 'failed undo restore', 'cancel']) {
+    test('finish visibility after manual changes preserves the current floors — ' + scenario, async () => {
+        const f = await fixture({ autoEnabled: false, liteChecks: true });
+        f.prepareSummary();
+        f.api.evaluate(`__fixtures.calls = 0;
+            requestMainApiSummary = async () => '第' + (++__fixtures.calls) + '次总结';`);
+        const undo = scenario === 'failed undo restore';
+        const execute = f.context.executeSlashCommandsWithOptions.bind(f.context);
+        const fail = async () => { throw new Error('visibility command failed'); };
+        if (undo) {
+            assert.equal(await f.api.runLargeSummary({ manual: true }), true);
+            f.context.chat.push(...Array.from({ length: 12 }, (_, i) => ({ mes: '后续剧情 ' + i })));
+            assert.equal(await f.api.runLargeSummary({ manual: true }), true);
+            f.context.executeSlashCommandsWithOptions = fail;
+            await f.api.evaluate('recoverLatestSummary("undo-restore")');
+        } else {
+            f.context.executeSlashCommandsWithOptions = fail;
+            await f.api.runLargeSummary({ manual: true });
+        }
+        f.context.executeSlashCommandsWithOptions = execute;
+        const command = undo ? 'unhide' : 'hide';
+        const manual = { callback: (_args, range) => execute('/' + command + ' ' + range) };
+        f.context.SlashCommandParser = { commands: { [command]: manual } };
+        f.api.installVisibilityCommandHooks();
+        await manual.callback({}, undo ? '10-21' : '15-15');
+        const before = bookEntry(f);
+        const op = before.extensions.auto_large_summary.lastOperation;
+        if (undo) assert.equal(op.combinedRestorePending, true);
+        else assert.equal(op.phase, 'saved');
+        assert.notEqual(op.manualEpoch, f.context.chatMetadata.auto_large_summary.visibilityEpoch);
+        const original = structuredClone(f.context.chat);
+        const commands = [...f.executed];
+        const writes = f.writes.length;
+        const calls = f.sandbox.__fixtures.calls;
+        let confirms = 0;
+        f.sandbox.window.confirm = () => { confirms++; return scenario !== 'cancel'; };
+        await f.api.evaluate('recoverLatestSummary("finish-visibility")');
+        assert.equal(confirms, 1);
+        assert.equal(f.api.state().sendLockDepth, 0);
+        assert.equal(f.sandbox.__fixtures.calls, calls);
+        assert.deepEqual(f.executed, commands);
+        assert.deepEqual(f.context.chat, original);
+        assert.equal(bookEntry(f).content, before.content);
+        if (scenario === 'cancel') {
+            assert.equal(f.writes.length, writes);
+            assert.equal(bookEntry(f).extensions.auto_large_summary.lastOperation.phase, 'saved');
+            return;
+        }
+        const finished = bookEntry(f).extensions.auto_large_summary.lastOperation;
+        assert.equal(finished.phase, undo ? 'undone' : 'complete');
+        assert.ok(!finished.combinedRestorePending);
+        f.context.chat.push({ mes: '新剧情' });
+        assert.equal(await f.api.runLargeSummary({ manual: true, hideAfter: false }), true);
+        assert.equal(f.sandbox.__fixtures.calls, calls + 1);
+    });
+}
+
+for (const scenario of ['normal', 'deferred', 'compact', 'compress', 'inherited', 'legacy', 'mismatched']) {
+    test('segmented summaries include older newly visible originals before hiding — ' + scenario, async () => {
+        const f = await fixture({ autoEnabled: false, keepRecent: 8, batchInputTokens: 4000 });
+        f.prepareSummary();
+        f.context.getTokenCountAsync = async text => text.length;
+        f.context.chat[1].mes = 'PREVIOUS_VISIBLE' + 'A'.repeat(6000);
+        f.context.chat[3].mes = 'NEWLY_VISIBLE';
+        f.context.chat[3].is_system = true;
+        f.context.chat[5].mes = 'STILL_HIDDEN';
+        f.context.chat[5].is_system = true;
+        f.api.evaluate(`__fixtures.requests = [];
+            requestMainApiSummary = async (_, prompt, options) => {
+                __fixtures.requests.push({ prompt, sourceOnly: options.sourceOnly });
+                return '已整理的记忆';
+            };`);
+        const requests = f.sandbox.__fixtures.requests;
+        assert.equal(await f.api.runLargeSummary({ manual: true, hideAfter: false }), true);
+        assert.ok(requests.length > 1 && requests.every(r => r.sourceOnly));
+        assert.ok(requests.some(r => r.prompt.includes('PREVIOUS_VISIBLE')));
+        assert.ok(requests.every(r => !r.prompt.includes('NEWLY_VISIBLE') && !r.prompt.includes('STILL_HIDDEN')));
+        if (['compact', 'compress'].includes(scenario)) {
+            assert.equal(await f.api.runLargeSummary({ operation: scenario }), true);
+        }
+        if (['inherited', 'legacy', 'mismatched'].includes(scenario)) {
+            const data = structuredClone(f.writes.at(-1).data);
+            const meta = data.entries[0].extensions.auto_large_summary;
+            delete meta.lastOperation;
+            if (scenario === 'legacy') delete meta.records[0].visibleRanges;
+            if (scenario === 'mismatched') meta.records[0].sourceDigest = 'different revision';
+            await f.context.saveWorldInfo(f.api.state().settings.worldBookName, data);
+        }
+        const execute = f.context.executeSlashCommandsWithOptions.bind(f.context);
+        f.context.SlashCommandParser = { commands: { unhide: { callback: async (_args, range) => execute('/unhide ' + range) } } };
+        f.api.installVisibilityCommandHooks();
+        await f.context.SlashCommandParser.commands.unhide.callback({}, '3-3');
+        f.context.chat.push({ mes: 'NEW_FLOOR' + 'Z'.repeat(6000), is_system: false });
+        requests.length = 0;
+        const deferred = scenario === 'deferred';
+        assert.equal(await f.api.runLargeSummary({ manual: true, hideAfter: !deferred }), true);
+        assert.ok(requests.length > 1 && requests.every(r => r.sourceOnly));
+        assert.equal(requests.filter(r => r.prompt.includes('NEWLY_VISIBLE')).length, 1);
+        assert.ok(requests.some(r => r.prompt.includes('NEW_FLOOR')));
+        assert.ok(requests.every(r => !r.prompt.includes('STILL_HIDDEN')));
+        assert.equal(requests.some(r => r.prompt.includes('PREVIOUS_VISIBLE')), ['legacy', 'mismatched'].includes(scenario));
+        if (deferred) {
+            const calls = requests.length;
+            assert.equal(f.context.chat[3].is_system, false);
+            await f.api.evaluate('recoverLatestSummary("hide-covered")');
+            assert.equal(requests.length, calls);
+        }
+        assert.equal(f.context.chat[3].is_system, true);
+        await f.api.evaluate('recoverLatestSummary("restore")');
+        assert.equal(f.context.chat[3].is_system, false);
+        assert.equal(f.context.chat[5].is_system, true);
+    });
+}
+
+for (const segmented of [false, true]) {
+    test('checkpoint update reads newly visible floors even without a suffix, segmented=' + segmented, async () => {
+        const f = await fixture({ autoEnabled: false, keepRecent: 8, batchInputTokens: segmented ? 4000 : 100000 });
+        f.prepareSummary();
+        f.context.getTokenCountAsync = async text => text.length;
+        f.context.chat[3].mes = '补读旧剧情' + (segmented ? '资料'.repeat(4500) : '');
+        f.context.chat[3].is_system = true;
+        f.context.chat[4].mes = '仍然隐藏的剧情';
+        f.context.chat[4].is_system = true;
+        f.context.chat[5].mes = '之前已读的剧情';
+        assert.equal(await f.api.runLargeSummary({ manual: true, hideAfter: false }), true);
+        f.context.chat[3].is_system = false;
+        f.api.evaluate(`__fixtures.calls = [];
+            requestMainApiSummary = async (_, prompt) => { __fixtures.calls.push(prompt); return '补全后的记忆'; };`);
+        let question;
+        const update = () => f.api.runLargeSummary({ operation: 'rebuild', confirmUpdate: true });
+        f.sandbox.window.confirm = text => { question = text; return false; };
+        assert.equal(await update(), false);
+        assert.match(question, /补读.*3.*1 条可见原文/);
+        assert.doesNotMatch(question, /不调用模型/);
+        assert.equal(f.sandbox.__fixtures.calls.length, 0);
+        assert.deepEqual(f.executed, []);
+        f.sandbox.window.confirm = () => true;
+        assert.equal(await update(), true);
+        const calls = f.sandbox.__fixtures.calls;
+        assert.equal(calls.length > 1, segmented);
+        assert.match(calls.join(''), /补读旧剧情/);
+        assert.doesNotMatch(calls.join(''), /仍然隐藏的剧情|之前已读的剧情/);
+        assert.equal(f.context.chat[3].is_system, true);
+        await f.api.evaluate('recoverLatestSummary("restore")');
+        assert.equal(f.context.chat[3].is_system, false);
+        assert.equal(f.context.chat[4].is_system, true);
+    });
+}
+
+test('finish visibility refuses a newer world book operation after confirmation', async () => {
+    const f = await fixture({ autoEnabled: false });
+    f.prepareSummary();
+    f.context.executeSlashCommandsWithOptions = async () => { throw new Error('failed hide'); };
+    await f.api.runLargeSummary({ manual: true });
+    f.context.chatMetadata.auto_large_summary.visibilityEpoch = 'manual-change';
+    f.controls.set('.als-next-action', { dataset: {} });
+    f.api.evaluate('syncActionState()');
+    assert.equal(f.controls.get('.als-next-action').dataset.action, 'finish-visibility');
+    assert.equal(f.controls.get('.als-next-action').disabled, false);
+    const data = structuredClone(f.writes.at(-1).data);
+    data.entries[0].extensions.auto_large_summary.lastOperation.id = 'a-different-operation';
+    const writes = f.writes.length;
+    f.sandbox.window.confirm = () => {
+        void f.context.saveWorldInfo(f.api.state().settings.worldBookName, data);
+        return true;
+    };
+    await f.api.evaluate('recoverLatestSummary("finish-visibility")');
+    assert.equal(f.writes.length, writes + 1);
+    assert.equal(bookEntry(f).extensions.auto_large_summary.lastOperation.phase, 'saved');
+    assert.deepEqual(f.executed, []);
+});

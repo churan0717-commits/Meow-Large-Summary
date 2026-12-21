@@ -235,6 +235,7 @@ export function planSummaryScope(chat, keep, archive, { manual = false, job, pen
 
 export function summaryResultText(operation, tokens) {
     if (!operation) return '';
+    if (operation.visibilityAccepted) return operation.phase === 'undone' ? '总结已撤销，原文保留手动调整后的显隐。' : '总结已保存，原文保留手动调整后的显隐。';
     if (operation.phase === 'undone') return operation.combinedRestorePending && !operation.messagesRestored
         ? '总结已撤销，原文恢复未完成；可继续恢复本次原文。'
         : operation.messagesRestored ? '本次整理已撤销，原文已恢复。' : '';
@@ -258,6 +259,9 @@ export function summaryPolicy({ settings, archive, journal, job, hasMemory, hasC
     const backup = lost && archive.memoryBackup?.archiveId === archive.archiveId;
     const restoring = journal?.combinedRestorePending && !journal.messagesRestored;
     const pendingHide = journal?.phase === 'saved' && !journal.messagesRestored && journal.hideEnd >= 0;
+    const visibilityChanged = Boolean(journal && (journal.manualEpoch ?? '') !== (archive?.visibilityEpoch ?? ''));
+    const canFinishVisibility = Boolean(settings?.enabled && hasChat && !lost && !job && !archive?.bookMovedFrom
+        && !archive?.pendingContinuation && !archive?.pendingSummarySave && (restoring || pendingHide));
     const canRestore = Boolean(!hasMemory && scope?.hiddenCount && !job && !archive?.pendingContinuation && !archive?.pendingSummarySave);
     const unavailable = !settings?.enabled ? '请先启用插件。'
         : !hasChat ? '请先打开一个角色卡的单人聊天存档。'
@@ -265,6 +269,7 @@ export function summaryPolicy({ settings, archive, journal, job, hasMemory, hasC
         : archive?.bookMovedFrom ? '正在核对新世界书，请刷新世界书状态。'
         : archive?.pendingContinuation ? '接续记忆尚未写入，请刷新世界书状态。'
         : archive?.pendingSummarySave ? '上次写入结果尚未确认，请先核对保存结果。'
+        : restoring && visibilityChanged ? '楼层显隐已手动调整，请确认按当前显隐结束。'
         : restoring ? '总结已撤销，请继续恢复本次原文。' : '';
     const connection = routeMissing ? '外部线路未就绪，请注册线路或更换总结连接。'
         : !hasPrompt ? '请填写总结提示词。' : '';
@@ -284,6 +289,7 @@ export function summaryPolicy({ settings, archive, journal, job, hasMemory, hasC
         : lost ? choose('accept-loss', '不恢复，继续聊天', false, true)
         : archive?.pendingContinuation ? choose('book-check', '重试导入总结')
         : archive?.pendingSummarySave || archive?.bookMovedFrom ? choose('book-check', '确认上次操作结果')
+        : canFinishVisibility && visibilityChanged ? choose('finish-visibility', '按当前显隐结束', false, true)
         : restoring ? choose('undo-restore', '继续恢复本次原文')
         : job?.invalid ? choose('discard-progress', '放弃损坏的进度', false, true)
         : job ? choose('resume', saveOnly ? '重试保存（不重新生成）' : job.operation === 'compress' ? '继续压缩' : '继续总结', !saveOnly)
@@ -292,7 +298,7 @@ export function summaryPolicy({ settings, archive, journal, job, hasMemory, hasC
         : canRestore && !scope.range ? choose('restore-orphaned', '恢复隐藏的原文', false, true)
         : scope && !scope.range && hasMemory ? choose('view-current', '查看完整记忆')
         : null;
-    return { primary, review, lost, backup, canRestore, pendingHide, restoring, unavailable, manualBlock,
+    return { primary, review, lost, backup, canRestore, pendingHide, restoring, visibilityChanged, canFinishVisibility, unavailable, manualBlock,
         autoBlock, toolBlock, canCheck, paused, canReview: !unavailable && !job,
         canUseMemory: !toolBlock && hasMemory, canRun: Boolean(!toolBlock && scope?.range) };
 }
@@ -304,6 +310,7 @@ export function automaticStatus(settings, archive, journal, { hasChat, busy, has
     if (archive?.pendingContinuation) return { label: '等待导入确认', reason: '接续总结尚未写入当前聊天的世界书条目，可重试导入。' };
     if (archive?.memoryLost || archive?.bookMovedFrom) return { label: '总结待恢复', reason: policy?.unavailable || '请先核对总结世界书。' };
     if (archive?.pendingSummarySave) return { label: '等待保存确认', reason: '请刷新世界书状态，确认上次总结是否已保存。' };
+    if (policy?.primary?.id === 'finish-visibility') return { label: '显隐已手动调整', reason: '请确认是否按当前显隐结束上次操作。' };
     if (journal?.combinedRestorePending && !journal.messagesRestored) return { label: '等待恢复原文', reason: '总结已撤销，请继续完成本次原文恢复。' };
     if (policy?.primary?.id === 'resume' || policy?.primary?.id === 'discard-progress') return { label: '有未完成的任务', reason: policy.autoBlock };
     const review = policy?.review ?? memoryReview(archive, archive?.round > 0);

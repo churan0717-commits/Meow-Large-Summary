@@ -5,7 +5,7 @@ import { renderSummaryReader } from './modules/summary-reader.js';
 import { mountFloatingPanel } from './modules/floating-panel.js';
 import { nativeScript, chatCompletionApi, tokenizerApi, regexApi, worldInfoNames, inputTokenBudget, isTauriTavernHost } from './modules/host-api.js';
 import { activeRecords, archiveTransition, branchRecords, combineRecords, consecutiveRanges, createHistoryDigestReader, entryRevision, historyDigest, memoryReview, memoryUpdateCheckpoint, messageFingerprint, recoveryMatches, sourceChangeAccepted, sourceDescription, summarySourceChanged, summaryScope, summaryResultText, automaticStatus, tokenComparisonText, textDigest, visibilityChanges } from './modules/summary-model.js';
-import { coveredCandidates, stageCoveredHide, finishVisibility } from './modules/summary-visibility.js';
+import { coveredCandidates, stageCoveredHide, finishVisibility, previouslyReadFloors, acceptCurrentVisibility } from './modules/summary-visibility.js';
 import { summaryPolicy, planSummaryScope } from './modules/summary-model.js';
 import { createCoveragePlan, captureCoverageSources, createCoverageVerifier, matchesRequestBody, thresholdBudgetWarning } from './modules/source-coverage.js';
 import { readWorldBook, saveVerifiedBook } from './modules/world-book.js';
@@ -26,7 +26,7 @@ import { MODULE_NAME, ENTRY_MARKER, resetArchive, bindArchiveIdentity, planBranc
 import { entryMetadata, listOwnedEntries, isOwnedEntry, summaryComment, archiveRecords, hasWorldBookEdit, consolidateArchive } from './modules/summary-archive.js';
 import { backupMemory, backupMetadata, isStrippedSummary, buildEntryIndex, repairEntryMarkers, repairedEntryIds, adoptChatEntry, labelOrphanEntries } from './modules/summary-archive.js';
 
-const EXTENSION_VERSION = '1.10.0';
+const EXTENSION_VERSION = '1.10.1';
 const SUMMARY_INJECTION_ID = 'meow_large_summary_instruction';
 
 let settings;
@@ -2467,7 +2467,8 @@ async function restoreOrphanedMessages() {
 async function recoverLatestSummary(action) {
     const extending = action === 'hide-covered';
     const keepVisible = action === 'keep-visible';
-    if ((!extending && !keepVisible && !['retry', 'restore', 'undo', 'undo-restore'].includes(action)) || !settings.enabled || sendLockDepth || archiveEditInProgress) return;
+    const finish = action === 'finish-visibility';
+    if ((!extending && !keepVisible && !finish && !['retry', 'restore', 'undo', 'undo-restore'].includes(action)) || !settings.enabled || sendLockDepth || archiveEditInProgress) return;
     const combined = action === 'undo-restore';
     const context = getContext();
     const archiveInfo = await ensureArchive(context);
@@ -2497,6 +2498,31 @@ async function recoverLatestSummary(action) {
                 throw new Error('聊天内容或手动隐藏状态已变化，请手动调整楼层；本次未覆盖你的操作。');
             }
         };
+        if (finish) {
+            const { archive } = archiveInfo;
+            const policy = currentSummaryPolicy(context, { entry });
+            const revision = entryRevision(entry, ENTRY_MARKER);
+            if (!policy.canFinishVisibility || !isSameArchive(getContext(), archiveInfo, context.characterId)
+                || revision !== entryRevision(currentSummaryEntry, ENTRY_MARKER)) {
+                throw new Error('当前操作已变化，请刷新世界书状态后再试。');
+            }
+            const task = policy.restoring ? '恢复原文' : '隐藏原文';
+            if (!window.confirm(`按当前显隐结束“${task}”？不会修改任何消息或总结正文。结束后不再自动处理这一次的显隐，仍隐藏的消息需要手动恢复。`)) return;
+            const updated = await updateSavedOperation(context, archiveInfo, journal.id, target => {
+                if (entryRevision(target, ENTRY_MARKER) !== revision) throw new Error('操作记录已变化，请重新核对。');
+                acceptCurrentVisibility(entryMetadata(target));
+            });
+            assertSummaryActive();
+            if (!isSameArchive(getContext(), archiveInfo, context.characterId)) return;
+            reconcileArchiveMetadata(archive, updated);
+            backupMemory(archive, updated);
+            archive.autoTriggerArmed = false;
+            await context.saveMetadata?.();
+            updateTaskStage('complete');
+            setStatus('已按当前显隐结束操作，消息和总结正文保持原样。');
+            void renderDirectory();
+            return;
+        }
         if (extending || keepVisible) {
             const archive = archiveInfo.archive;
             const policy = currentSummaryPolicy(context, { entry });
@@ -2739,10 +2765,16 @@ async function generateResumableSummary(context, { archiveId, sourceChat, source
             || live.chatMetadata?.[MODULE_NAME]?.archiveId !== archiveId) throw new Error('聊天已切换，已停止总结并保留进度。');
     };
     const background = operation === 'rebuild' ? checkpoint?.content ?? '' : beforeEntry?.content ?? '';
-    const previousEnd = operation === 'rebuild' ? checkpoint?.sourceEnd ?? -1 : entryMetadata(beforeEntry)?.sourceEnd ?? -1;
+    const previous = entryMetadata(beforeEntry);
+    const previousEnd = operation === 'rebuild' ? checkpoint?.sourceEnd ?? -1 : previous?.sourceEnd ?? -1;
+    // A previously hidden floor can become visible without changing its
+    // fingerprint. Never drop such a floor just because it predates the cursor.
+    const read = operation === 'summary' && previousEnd < sourceSnapshot.length
+        ? previouslyReadFloors(previous, previousEnd, previous?.sourceDigest) : null;
     const sources = MERGE_ONLY.has(operation) ? [{ label: '已有总结', text: background }]
-        : sourceSnapshot.flatMap((message, index) => !message || message.empty || index <= previousEnd
-            || (operation === 'summary' && message.is_system) ? []
+        : sourceSnapshot.flatMap((message, index) => !message || message.empty
+            || (operation === 'summary' ? message.is_system || read?.has(index)
+                : index <= previousEnd && !checkpoint?.extraFloors?.has(index)) ? []
             : [{ label: `第 ${index} 层 · ${message.name ?? (message.is_user ? '用户' : '角色')}`, text: String(message.mes ?? '') }]);
     const hostBudget = await inputTokenBudget(context);
     check();
@@ -2808,6 +2840,18 @@ async function generateResumableSummary(context, { archiveId, sourceChat, source
     return summary;
 }
 
+function checkedUpdateSource(entry, chat) {
+    const checkpoint = memoryUpdateCheckpoint(archiveRecords(entry ?? {}), chat);
+    if (!checkpoint) return null;
+    const read = previouslyReadFloors(entryMetadata(entry), checkpoint.sourceEnd, historyDigest(chat, checkpoint.sourceEnd));
+    const extraFloors = new Set();
+    for (let i = 0; i <= checkpoint.sourceEnd; i++) {
+        const message = chat[i];
+        if (message && !message.is_system && !read.has(i) && String(message.mes ?? '').trim()) extraFloors.add(i);
+    }
+    return { ...checkpoint, extraFloors };
+}
+
 function confirmMemoryUpdate(chat, checkpoint, hasMemory, keepRecent, hideAfter) {
     const start = (checkpoint?.sourceEnd ?? -1) + 1;
     const suffix = chat.slice(start);
@@ -2815,20 +2859,28 @@ function confirmMemoryUpdate(chat, checkpoint, hasMemory, keepRecent, hideAfter)
     const hidden = suffix.filter(message => message?.is_system).length;
     const plan = planSummaryScope(chat, keepRecent, null, { rebuild: true, hideAfter });
     const visibility = plan.pendingCount ? `保存后新增隐藏 ${plan.pendingCount} 条，最近 ${keepRecent} 条不新增隐藏。` : '保存后不改变楼层显隐。';
-    if (!count && checkpoint) return window.confirm(`旧总结已覆盖当前全部原文。直接恢复这份总结？${hasMemory ? '当前总结将被替换，旧版保留在记录里。' : ''}本次不调用模型。${visibility}`);
-    const source = checkpoint ? `沿用已核对的总结，从第 ${start} 层接着整理` : '从头整理当前聊天';
+    const extra = checkpoint?.extraFloors;
+    if (!count && checkpoint && !extra.size) return window.confirm(`旧总结已覆盖当前全部原文。直接恢复这份总结？${hasMemory ? '当前总结将被替换，旧版保留在记录里。' : ''}本次不调用模型。${visibility}`);
+    const source = !checkpoint ? '从头整理当前聊天' : count
+        ? `沿用已核对的总结，从第 ${start} 层接着整理` : '沿用已核对的总结，补充可见原文';
+    const extraRange = extra?.size === 1 ? extra.values().next().value : extra?.size ? `${extra.values().next().value}–${[...extra].at(-1)}` : '';
+    const earlier = extra?.size ? `将补读第 ${extraRange} 层中无法确认已读的 ${extra.size} 条可见原文。` : '';
+    const range = count ? `将发送第 ${start}–${chat.length - 1} 层共 ${count} 条原文给模型，其中 ${hidden} 条已隐藏（可能含手动隐藏的消息）。` : '';
     const save = hasMemory ? '成功后替换当前总结，旧版保留在记录里。' : '总结只保存在当前聊天的记录里。';
-    return window.confirm(`${source}？\n将发送第 ${start}–${chat.length - 1} 层共 ${count} 条原文给模型，其中 ${hidden} 条已隐藏（可能含手动隐藏的消息）。长聊天可能分多次调用。\n${save}${visibility}`);
+    return window.confirm(`${source}？\n${earlier}${range}长聊天可能分多次调用。\n${save}${visibility}`);
 }
 
 function memoryUpdatePrompt(template, chat, checkpoint) {
     const start = (checkpoint?.sourceEnd ?? -1) + 1;
-    const source = chat.slice(start).map((message, offset) => message == null || message.empty ? '' :
-        `[第 ${start + offset} 层 · ${message.name ?? (message.is_user ? '用户' : '角色')}]\n${message.mes ?? ''}`).join('\n\n');
+    const line = (message, index) => message == null || message.empty ? '' :
+        `[第 ${index} 层 · ${message.name ?? (message.is_user ? '用户' : '角色')}]\n${message.mes ?? ''}`;
+    const source = chat.slice(start).map((message, offset) => line(message, start + offset)).join('\n\n');
     if (!checkpoint) return sourceTaskPrompt('只根据当前聊天原文生成完整总结', template, source);
+    const earlier = [...checkpoint.extraFloors].map(index => line(chat[index], index)).join('\n\n');
     return sourceTaskPrompt('沿用有效旧总结并更新后续记忆', template,
         `【已验证有效的旧总结，覆盖至第 ${checkpoint.sourceEnd} 层】\n${checkpoint.content}\n\n`
-        + `【后续原文，从第 ${start} 层开始；包含这一区间内的隐藏消息】\n${source}`);
+        + (earlier ? `【补读此前无法确认已整理的可见原文，合并时避免重复】\n${earlier}\n\n` : '')
+        + (source ? `【后续原文，从第 ${start} 层开始；包含这一区间内的隐藏消息】\n${source}` : ''));
 }
 
 async function runLargeSummary({ manual = false, operation = 'summary', modeOverride = null, promptOverride = null,
@@ -2957,7 +3009,7 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
         }
         hideAfter ??= pendingJob ? pendingJob.hideAfter !== false : settings.hideAfter !== false;
         const keepRecent = Math.max(1, Math.floor(Number(settings.keepRecent) || 1));
-        const checkpoint = operation === 'rebuild' && !fromOriginals ? memoryUpdateCheckpoint(archiveRecords(beforeEntry ?? {}), sourceChat) : null;
+        const checkpoint = operation === 'rebuild' && !fromOriginals ? checkedUpdateSource(beforeEntry, sourceChat) : null;
         if (operation === 'rebuild') {
             // Only the explicit home action can approve sending the entire chat.
             // Resumed tasks must still match their original prompt and source signature.
@@ -3016,7 +3068,7 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
         updateTaskStage(saveOnly ? 'saving' : 'generating');
         showProgress(saveOnly ? '正在核对并保存已有正文…' : operation === 'compact' ? '正在合并已有总结，不改变消息可见状态…'
             : operation === 'compress' ? `正在压缩已有总结（目标 ${target} token），不改变消息可见状态…` : '正在大总结中，请等待…');
-        const summary = !pendingJob && checkpoint?.sourceEnd === sourceEnd ? checkpoint.content
+        const summary = !pendingJob && checkpoint?.sourceEnd === sourceEnd && !checkpoint.extraFloors.size ? checkpoint.content
             : await generateResumableSummary(context, { archiveId: archiveInfo.archive.archiveId, sourceChat, sourceEnd,
                 sourceDigest, beforeEntry, beforeRevision, operation, mode, modeOverride, prompt: String(prompt),
                 template: String(resolvedTemplate), combineNewSegments, checkpoint, keepRecent, sourceSnapshot, hideAfter, hideEnd, compressTarget: target, compressRounds, promptOverride });
@@ -3109,6 +3161,7 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
                 round, mode, promptStyle, content: String(summary).trim(), createdAt: now.toISOString(),
                 coveredFrom: range.coveredFrom, coveredTo: range.coveredTo,
                 id: operationId, operation, sourceEnd: recordSourceEnd, sourceDigest: recordSourceDigest,
+                ...(journal.visibleRanges ? { visibleRanges: journal.visibleRanges } : {}),
             }],
         };
         const expectedContent = mode === 'incremental' && existingEntry?.content?.trim()
@@ -4291,6 +4344,8 @@ function syncActionState() {
     setUiHidden('.als-hide-covered', !covered.length);
     setUiText('.als-hide-covered-help', covered.length ? `可隐藏 ${covered.length} 条，最远到第 ${covered.at(-1)} 层。不调用模型。` : '');
     setUiHidden('.als-keep-visible', busy || primary?.id !== 'retry-hide');
+    setUiHidden('.als-finish-visibility', busy || !policy.canFinishVisibility || primary?.id === 'finish-visibility'
+        || (!policy.restoring && !review));
     setUiHidden('.als-continue-source', !hasMemory || needsRebuild);
     setUiHidden('.als-compress', !hasMemory);
     setUiText('.als-tools-help', policy.toolBlock);
@@ -4298,6 +4353,7 @@ function syncActionState() {
     const controls = {
         '.als-hide-covered': !covered.length,
         '.als-keep-visible': busy || primary?.id !== 'retry-hide',
+        '.als-finish-visibility': busy || !policy.canFinishVisibility,
         '.als-restart': rebuildDisabled,
         '.als-continue-source': rebuildDisabled || !hasMemory,
         '.als-resume': busy || !job || job.invalid || Boolean(policy.manualBlock),
@@ -4310,8 +4366,8 @@ function syncActionState() {
         '.als-compress-confirm': Boolean(compressReason),
         '.als-rebuild': busy || !reviewAvailable || Boolean(policy.manualBlock) || !(needsRebuild || retained),
         '.als-retain-memory': busy || !reviewAvailable || !review?.keep || journal?.phase === 'saved',
-        '.als-retry-hide': busy || needsRebuild || journal?.phase !== 'saved' || journal.hideEnd < 0,
-        '.als-restore': busy || !journal?.changes?.length || Boolean(journal?.messagesRestored),
+        '.als-retry-hide': busy || policy.visibilityChanged || needsRebuild || journal?.phase !== 'saved' || journal.hideEnd < 0,
+        '.als-restore': busy || policy.visibilityChanged || !journal?.changes?.length || Boolean(journal?.messagesRestored),
         '.als-undo': busy || !journal || journal.phase === 'undone',
         '.als-undo-restore': busy || !journal || (journal.phase === 'undone' && !journal.combinedRestorePending),
         '.als-view-current': !entry,
@@ -4330,9 +4386,9 @@ function syncActionState() {
     setUiHidden('.als-directory-actions', !canImport && !hasMemory);
     if (selectedSummary) updateRecordImportActions(directoryData?.entries?.[selectedSummary.uid]);
     setUiText('.als-undo-restore', journal?.combinedRestorePending ? '继续恢复本次原文' : '撤销本次整理');
-    setUiHidden('.als-undo-restore', !journal || journal.phase === 'undone');
+    setUiHidden('.als-undo-restore', !journal || journal.phase === 'undone' || (policy.visibilityChanged && Boolean(journal.changes?.length)));
     setUiHidden('.als-recovery', !journal);
-    setUiHidden('.als-retry-hide', primary?.id === 'retry-hide' || journal?.phase !== 'saved' || Boolean(journal?.messagesRestored));
+    setUiHidden('.als-retry-hide', policy.visibilityChanged || primary?.id === 'retry-hide' || journal?.phase !== 'saved' || Boolean(journal?.messagesRestored));
     setUiHidden('.als-compact', !hasMemory);
     const rebuild = ui.querySelector('.als-rebuild');
     if (rebuild) {
@@ -4394,6 +4450,7 @@ function syncActionState() {
             ? '聊天存档里有总结备份，可以原样恢复，不调用模型。' : '这份总结没有备份（1.8.0 之前保存的），可以恢复隐藏的原文，之后的总结会重新整理。'}`
         : archive?.pendingContinuation ? `接续记忆尚未写入，请检查世界书“${archive.pendingContinuation.bookName}”并刷新。`
         : archive?.pendingSummarySave ? '上次写入结果尚未确认，请先刷新世界书状态。'
+        : primary?.id === 'finish-visibility' ? '你已手动调整过楼层。可以保留现在的显隐，结束上次未完成的操作。'
         : journal?.combinedRestorePending && !journal.messagesRestored ? '总结已撤销，原文尚未全部恢复。继续恢复不会再次撤销或重新生成。'
         : job && !job.invalid && policy.manualBlock ? policy.manualBlock
         : job && !job.invalid ? (job.operation === 'compress' ? '本次只处理已保存的总结。' : `本轮范围截至第 ${job.sourceEnd} 层。停止后新增的消息留到下一轮。`)
@@ -4980,6 +5037,7 @@ async function renderSettings() {
         }),
         'hide-covered': () => recoverLatestSummary('hide-covered'),
         'keep-visible': () => recoverLatestSummary('keep-visible'),
+        'finish-visibility': () => recoverLatestSummary('finish-visibility'),
         'retry-hide': () => recoverLatestSummary('retry'),
         restore: () => recoverLatestSummary('restore'),
         undo: () => recoverLatestSummary('undo'),

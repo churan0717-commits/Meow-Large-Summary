@@ -68,6 +68,7 @@ export function settingsMarkup(version) {
                 <label class="als-field">保存之后<select class="text_pole als-once-visibility"><option value="">沿用默认选择</option><option value="keep">只总结，不隐藏</option><option value="hide">按保留条数隐藏</option></select></label>
                 <p class="als-once-help als-help"></p>
               </div>
+              <button type="button" class="als-text-button als-finish-visibility" hidden>按当前显隐结束</button>
               <button type="button" class="als-text-button als-keep-visible" hidden>原文保持可见</button>
               <button type="button" class="menu_button als-resume" hidden>继续总结</button>
               <button type="button" class="menu_button als-restore-orphaned" hidden>恢复隐藏的原文</button>

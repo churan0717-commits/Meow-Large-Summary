@@ -434,7 +434,7 @@ test('reloading reconciles old source digests and undoing a checkpoint update re
 });
 
 test('memory update for a long hidden chat sends only a valid checkpoint and the changed suffix', async () => {
-    const f = await fixture({ autoEnabled: false, keepRecent: 14 });
+    const f = await fixture({ autoEnabled: false, keepRecent: 14, summaryStrategy: 'segmented' });
     f.prepareSummary();
     f.context.chat = Array.from({ length: 1100 }, (_, i) => ({ mes: `初始原文 ${i}`, name: '角色 A' }));
     f.api.evaluate('requestMainApiSummary = async () => "有效的旧记忆";');
@@ -4409,9 +4409,93 @@ function prepareLongSummary(f) {
     f.context.getTokenCountAsync = async text => text.length;
 }
 
+function assertSingleOverflow(f, limit) {
+    const status = f.controls.get('.als-status').textContent;
+    assert.match(status, /一次总结.*未发送.*自动分段/);
+    assert.ok(status.includes(limit.toLocaleString()), status);
+    assert.equal(f.api.evaluate('summaryJob("archive-a")'), null, 'no empty progress to discard before retry');
+    assert.equal(f.api.evaluate('summaryJobStore.read("archive-a")'), null, 'no stale progress after reload');
+    assert.equal(f.api.state().sendLockDepth, 0);
+    assert.equal(f.writes.length, 0);
+    assert.deepEqual(f.executed, []);
+    assert.ok(f.context.chat.every(message => !message.is_system));
+}
+
+for (const manual of [false, true]) {
+    test(`single summary stops before generation and can be retried with more context (manual=${manual})`, async () => {
+        const f = await fixture({ keepRecent: 2, batchInputTokens: 4000 });
+        prepareLongSummary(f);
+        f.context.mainApi = 'openai';
+        f.context.chatCompletionSettings = { openai_max_context: 34000, openai_max_tokens: 2000 };
+        f.api.evaluate(`__fixtures.calls = []; requestMainApiSummary = async (_, prompt, options) => {
+            __fixtures.calls.push(options.sourceOnly);
+            return '一次整理完成';
+        };`);
+        assert.notEqual(await f.api.runLargeSummary({ manual }), true);
+        assertSingleOverflow(f, 32000);
+        assert.equal(f.sandbox.__fixtures.calls.length, 0);
+        if (!manual) assert.equal(f.api.evaluate('canSummarize(getContext(), true)'), false);
+
+        // The chat alone is over 35k. Neither the old cap nor the 30% reserve applies.
+        f.context.chatCompletionSettings.openai_max_context = 52000;
+        assert.equal(await f.api.runLargeSummary({ manual: true }), true);
+        assert.deepEqual(Array.from(f.sandbox.__fixtures.calls), [false]);
+        assert.equal(bookEntry(f).content, '一次整理完成');
+        assert.equal(f.api.evaluate('canSummarize(getContext(), true)'), true);
+    });
+}
+
+test('a stopped single summary keeps its source range and sends the previous memory once when merging', async () => {
+    const f = await fixture({ mode: 'merged' });
+    f.prepareSummary();
+    f.api.evaluate(`requestMainApiSummary = async () => '旧记忆';`);
+    assert.equal(await f.api.runLargeSummary({ manual: true }), true);
+    f.context.chat.push({ mes: '中断前的新增剧情', is_system: false });
+    f.api.evaluate(`requestMainApiSummary = async () => { cancelCurrentTask(); return '未完成'; };`);
+    assert.notEqual(await f.api.runLargeSummary({ manual: true }), true);
+    f.context.chat.push({ mes: '中断后才有的剧情', is_system: false });
+    f.api.evaluate(`settings.summaryStrategy = 'segmented';
+        __fixtures.calls = []; requestMainApiSummary = async (_, prompt, options) => {
+            __fixtures.calls.push({ prompt, sourceOnly: options.sourceOnly });
+            return '合并完成';
+        };`);
+    assert.equal(await f.api.evaluate('resumeSummaryJob()'), true);
+    const calls = f.sandbox.__fixtures.calls;
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].sourceOnly);
+    assert.match(calls[0].prompt, /旧记忆/);
+    assert.match(calls[0].prompt, /中断前的新增剧情/);
+    assert.doesNotMatch(calls[0].prompt, /中断后才有的剧情/);
+    assert.equal(bookEntry(f).extensions.auto_large_summary.sourceEnd, 30);
+});
+
+test('a provider context rejection stops after one request and lets the user change models', async () => {
+    const f = await fixture();
+    f.prepareSummary({ nativeRequest: true });
+    const fetch = f.sandbox.fetch;
+    let calls = 0;
+    f.sandbox.fetch = async (url, init) => {
+        if (!url.endsWith('/generate')) return fetch(url, init);
+        calls++;
+        return new Response(JSON.stringify({ error: { code: 'context_length_exceeded' } }), { status: 400 });
+    };
+    f.context.generate = async () => {
+        const payload = { type: 'quiet', messages: [{ role: 'user', content: 'source' }] };
+        f.api.onMainApiRequest(payload);
+        return f.sandbox.fetch('/api/backends/chat-completions/generate', { body: JSON.stringify(payload) });
+    };
+    assert.notEqual(await f.api.runLargeSummary({ manual: true }), true);
+    assert.equal(calls, 1);
+    assert.match(f.controls.get('.als-status').textContent, /模型.*上下文.*自动分段/);
+    assert.doesNotMatch(f.controls.get('.als-status').textContent, /未发送/);
+    assert.equal(f.api.evaluate('summaryJob("archive-a")'), null);
+    assert.equal(f.writes.length, 0);
+    assert.deepEqual(f.executed, []);
+});
+
 test('segmented stop survives reload, resumes only incomplete steps, and commits one undoable operation', async () => {
     const storage = new Map();
-    const f = await fixture({ keepRecent: 2 }, storage);
+    const f = await fixture({ keepRecent: 2, summaryStrategy: 'segmented' }, storage);
     prepareLongSummary(f);
     f.api.evaluate(`__fixtures.calls = 0; requestMainApiSummary = async (_, prompt, options) => {
         if (!options.sourceOnly) throw new Error('large chat must use bounded source');
@@ -4430,10 +4514,12 @@ test('segmented stop survives reload, resumes only incomplete steps, and commits
 
     const g = await fixture({ keepRecent: 2 }, storage);
     prepareLongSummary(g);
+    assert.equal(g.api.state().settings.summaryStrategy, 'single', 'new settings do not change a pending task');
     g.context.chatMetadata = structuredClone(f.context.chatMetadata);
     g.context.chat.push({ mes: 'NEW MESSAGE AFTER STOP', name: '用户', is_user: true, is_system: false });
     for (const selector of ['.als-hide-count', '.als-keep-count', '.als-keep-range']) g.controls.set(selector, { textContent: '' });
     g.api.evaluate('syncActionState()');
+    assert.match(g.controls.get('.als-action-context').textContent, /仍按自动分段/);
     assert.equal(g.controls.get('.als-hide-count').textContent, '4 条');
     assert.equal(g.controls.get('.als-keep-count').textContent, '3 条');
     g.api.evaluate(`__fixtures.calls = 0; requestMainApiSummary = async (_, prompt, options) => {
@@ -4462,7 +4548,7 @@ test('segmented stop survives reload, resumes only incomplete steps, and commits
 
 test('discarding a reloaded interrupted job clears stored progress without model calls or changing saved memory or visibility', async () => {
     const storage = new Map();
-    const f = await fixture({ keepRecent: 2 }, storage);
+    const f = await fixture({ keepRecent: 2, summaryStrategy: 'segmented' }, storage);
     prepareLongSummary(f);
     f.api.evaluate(`__fixtures.calls = 0; requestMainApiSummary = async () => {
         if (++__fixtures.calls === 2) { cancelCurrentTask(); return 'unfinished'; }
@@ -4503,7 +4589,7 @@ test('discard reconciles a failed save with the actual worldbook and allows a fr
 });
 
 test('discard retains progress and explains the failure if browser deletion does not take effect', async () => {
-    const f = await fixture({ keepRecent: 2 });
+    const f = await fixture({ keepRecent: 2, summaryStrategy: 'segmented' });
     prepareLongSummary(f);
     f.api.evaluate(`requestMainApiSummary = async () => { cancelCurrentTask(); return 'unfinished'; };`);
     await f.api.runLargeSummary({ manual: true });
@@ -4549,7 +4635,7 @@ test('discard retains the pending result when its uncertain worldbook write cann
 });
 
 test('discard refuses the old confirmation after switching to another chat', async () => {
-    const f = await fixture({ keepRecent: 2 });
+    const f = await fixture({ keepRecent: 2, summaryStrategy: 'segmented' });
     prepareLongSummary(f);
     f.api.evaluate(`requestMainApiSummary = async () => { cancelCurrentTask(); return 'unfinished'; };`);
     await f.api.runLargeSummary({ manual: true });
@@ -4564,7 +4650,7 @@ for (const [change, reason] of [
     ['source', /第 0–5 层的原文/], ['visibility', /第 0–5 层的楼层显隐/], ['settings', /模板/],
     ['worldbook', /世界书名称或这份总结/], ['model', /模型、线路/], ['budget', /输入预算/],
 ]) test(`stopped summary rejects changed ${change} without new model calls`, async () => {
-    const f = await fixture({ keepRecent: 2 });
+    const f = await fixture({ keepRecent: 2, summaryStrategy: 'segmented' });
     prepareLongSummary(f);
     f.api.evaluate(`__fixtures.calls = 0; requestMainApiSummary = async () => {
         __fixtures.calls++; if (__fixtures.calls === 2) throw new Error('network failure'); return 'first segment';
@@ -4588,7 +4674,7 @@ for (const [change, reason] of [
 
 test('a resumed segmented summary accepts new retention and hide choices without regenerating completed steps', async () => {
     const storage = new Map();
-    const f = await fixture({ keepRecent: 2 }, storage);
+    const f = await fixture({ keepRecent: 2, summaryStrategy: 'segmented' }, storage);
     prepareLongSummary(f);
     f.api.evaluate(`requestMainApiSummary = async (_, prompt) => {
         if (__fixtures.first) throw new Error('stopped');
@@ -4744,6 +4830,7 @@ test('silent native model requests time out, release controls and retain a retry
 test('one numeric batch budget migrates once, can be edited independently, and respects host headroom', async () => {
     for (const [mode, expected] of [['safe', 24000], ['seg60k', 60000], ['context', 100000], ['custom', 83001]]) {
         const f = await fixture({ inputCap: mode, inputCapTokens: 83001, threshold: 80000 });
+        assert.equal(f.api.state().settings.summaryStrategy, 'single');
         assert.equal(f.api.state().settings.batchInputTokens, expected);
         assert.equal(f.api.evaluate('summaryInputBudget(null)'), expected);
         assert.equal(f.api.evaluate('summaryInputBudget(20000)'), 14000);
@@ -4763,6 +4850,7 @@ test('fresh installs default to MoM style, eight retained messages, a 100000-tok
     assert.equal(s.promptStyle, 'chronicle');
     assert.equal(s.keepRecent, 8);
     assert.equal(s.threshold, 100000);
+    assert.equal(s.summaryStrategy, 'single');
     assert.equal(s.batchInputTokens, 100000);
     assert.equal(s.compressTarget, 10000);
     assert.equal(s.prompt, defaultPrompt('chronicle', 'incremental'));
@@ -4890,16 +4978,27 @@ test('completed compression retries a failed save offline without rerunning the 
     assert.equal(bookEntry(f).content, '压缩后正文');
 });
 
-test('oversized saved memory is compressed in bounded segments with the target in each request', async () => {
+test('oversized memory stays untouched until the user opts into bounded compression segments', async () => {
     const f = await fixture({ autoEnabled: false, compressTarget: 500 });
     f.prepareSummary();
     f.api.evaluate(`requestMainApiSummary = async () => '旧总结'.repeat(3500);`);
     assert.equal(await f.api.runLargeSummary({ manual: true }), true);
     f.context.getTokenCountAsync = async text => text.length;
     const executed = f.executed.length;
-    f.api.evaluate(`settings.batchInputTokens = 4000; requestMainApiSummary = async (_, prompt, options) => {
+    const writes = f.writes.length;
+    f.api.evaluate(`settings.batchInputTokens = 4000; __fixtures.calls = 0;
+        requestMainApiSummary = async () => { __fixtures.calls++; return '不应覆盖'; };`);
+    for (const operation of ['compact', 'compress']) {
+        assert.notEqual(await f.api.runLargeSummary({ operation }), true);
+        assert.match(f.controls.get('.als-status').textContent, /一次总结.*未发送.*自动分段/);
+        assert.equal(f.api.evaluate('summaryJob("archive-a")'), null);
+        assert.equal(f.sandbox.__fixtures.calls, 0);
+        assert.equal(f.writes.length, writes);
+        assert.equal(f.executed.length, executed);
+    }
+    f.api.evaluate(`settings.summaryStrategy = 'segmented'; requestMainApiSummary = async (_, prompt, options) => {
         if (!options.sourceOnly || !prompt.includes('目标：全文不超过 500 token') || prompt.length > 4000) throw new Error('invalid compression request');
-        __fixtures.calls = (__fixtures.calls ?? 0) + 1;
+        __fixtures.calls++;
         return prompt.includes('整合各段压缩结果') ? '合并后的压缩结果' : '该段的压缩结果';
     };`);
     assert.equal(await f.api.runLargeSummary({ operation: 'compress' }), true);
@@ -5252,6 +5351,9 @@ test('budget preview distinguishes assembly and batch limits, including after sa
     f.controls.set('.als-effective-budget', {});
     const preview = () => f.controls.get('.als-effective-budget').textContent;
     f.api.evaluate('currentInputBudget = 20000; syncBudgetPreview()');
+    assert.match(preview(), /20,000/);
+    assert.doesNotMatch(preview(), /70%/);
+    f.api.evaluate('settingsDraft.summaryStrategy = "segmented"; syncBudgetPreview()');
     assert.match(preview(), /14,000.*主连接可用输入的 70%/);
     f.api.evaluate('settingsDraft.batchBudgetMode = "manual"; syncBudgetPreview()');
     assert.match(preview(), /20,000.*主连接可用输入/);
@@ -5263,6 +5365,7 @@ test('budget preview distinguishes assembly and batch limits, including after sa
     assert.match(preview(), /50,000.*副 API.*20,000/);
     await f.api.saveSettingsDraft();
     const g = await fixture(f.savedPreferences.at(-1).auto_large_summary);
+    assert.equal(g.api.state().settings.summaryStrategy, 'segmented');
     assert.equal(g.api.state().settings.batchBudgetMode, 'manual');
     assert.equal(g.api.state().settings.compressRounds, 1);
     assert.equal(g.api.buildSecondaryRequest(g.context, { prompt: '输入' }, g.api.getSecondaryConfig()).max_tokens, 8192);
@@ -5287,8 +5390,9 @@ test('an invalid output budget is reported on save only for the selected seconda
 });
 
 test('invalid budget preferences revert to safe defaults without changing other saved limits', async () => {
-    const f = await fixture({ batchBudgetMode: 'weird', secondaryMaxTokens: -5, compressRounds: 35, batchInputTokens: 43123 });
+    const f = await fixture({ summaryStrategy: 'weird', batchBudgetMode: 'weird', secondaryMaxTokens: -5, compressRounds: 35, batchInputTokens: 43123 });
     const s = f.api.state().settings;
+    assert.equal(s.summaryStrategy, 'single');
     assert.equal(s.batchBudgetMode, 'auto');
     assert.equal(s.secondaryMaxTokens, 65536);
     assert.equal(s.compressRounds, 3);
@@ -5296,7 +5400,7 @@ test('invalid budget preferences revert to safe defaults without changing other 
 });
 
 test('external input declarations are planning-only and never override the route output limit', async () => {
-    const f = await fixture({ apiMode: 'external', batchInputTokens: 50000, secondaryMaxTokens: 8096 });
+    const f = await fixture({ apiMode: 'external', summaryStrategy: 'segmented', batchInputTokens: 50000, secondaryMaxTokens: 8096 });
     f.controls.set('.als-effective-budget', {});
     f.sandbox.window.MeowLargeSummary.setExternalRoute({ id: 'demo', label: '测试线路', resolve: async () => ({
         chat_completion_source: 'custom', model: 'demo', max_input_tokens: 30000, max_tokens: 2168,
@@ -5315,7 +5419,7 @@ test('external input declarations are planning-only and never override the route
 
 for (const apiMode of ['main', 'secondary', 'external']) {
     test(`a small host assembly budget only limits full assembly and main-model requests (${apiMode})`, async () => {
-        const f = await fixture({ apiMode, autoEnabled: false, batchInputTokens: 24000, secondaryModel: 'demo',
+        const f = await fixture({ apiMode, summaryStrategy: 'segmented', autoEnabled: false, batchInputTokens: 24000, secondaryModel: 'demo',
             secondaryUrl: 'https://example.test/v1', prompts: { incremental: '只记要点' } });
         if (apiMode === 'external') f.sandbox.window.MeowLargeSummary.setExternalRoute({
             id: 'demo', label: '测试线路', resolve: async () => ({ chat_completion_source: 'custom', model: 'demo', max_input_tokens: 5000 }),
@@ -5340,11 +5444,12 @@ for (const apiMode of ['main', 'secondary', 'external']) {
     });
 }
 
-for (const scenario of ['main', 'secondary', 'external', 'text', 'missing floor', 'tokenizer error', 'Gemini batches']) {
-    test(`final request budget checks the assembled payload before fetch (${scenario})`, async () => {
+for (const scenario of ['main', 'secondary', 'external', 'text', 'missing floor', 'tokenizer error', 'Gemini batches'])
+for (const summaryStrategy of scenario === 'Gemini batches' ? ['segmented'] : ['single', 'segmented']) {
+    test(`final request budget checks the assembled payload before fetch (${scenario}, ${summaryStrategy})`, async () => {
         const shielded = scenario === 'Gemini batches';
         const apiMode = shielded || scenario === 'external' ? 'external' : scenario === 'secondary' ? 'secondary' : 'main';
-        const f = await fixture({ apiMode, autoEnabled: false, streamSummary: false, batchInputTokens: 4000,
+        const f = await fixture({ apiMode, summaryStrategy, autoEnabled: false, streamSummary: false, batchInputTokens: 4000,
             secondaryUrl: 'https://secondary.test/v1', secondaryKey: 'fixture-key', secondaryModel: 'demo',
             prompts: { incremental: '只记要点' } });
         f.sandbox.TextEncoder = TextEncoder;
@@ -5356,7 +5461,8 @@ for (const scenario of ['main', 'secondary', 'external', 'text', 'missing floor'
         });
         f.prepareSummary({ nativeRequest: true, coverage: true });
         f.context.mainApi = scenario === 'text' ? 'kobold' : 'openai';
-        f.context.chatCompletionSettings = { openai_max_context: 20000, openai_max_tokens: 2000 };
+        const hostInput = summaryStrategy === 'single' && apiMode === 'main' ? 4500 : 18000;
+        f.context.chatCompletionSettings = { openai_max_context: hostInput + 2000, openai_max_tokens: 2000 };
         if (shielded) f.context.chat.forEach(message => { message.mes += '记'.repeat(300); });
         const counted = [], sent = [], fetch = f.sandbox.fetch;
         let assemblies = 0;
@@ -5380,7 +5486,7 @@ for (const scenario of ['main', 'secondary', 'external', 'text', 'missing floor'
             assemblies++;
             f.api.onGenerationAfterCommands('quiet', {}, false);
             const core = f.context.chat.map((message, index) => ({ ...message, index }));
-            f.interceptor(core, 18000, () => assert.fail('unexpected abort'), 'quiet');
+            f.interceptor(core, hostInput, () => assert.fail('unexpected abort'), 'quiet');
             const messages = [{ role: 'system', content: '长预设'.repeat(1800) },
                 ...core.slice(scenario === 'missing floor' ? 1 : 0).map(message => ({
                     role: message.is_user ? 'user' : 'assistant', content: message.mes,
@@ -5406,8 +5512,17 @@ for (const scenario of ['main', 'secondary', 'external', 'text', 'missing floor'
             assert.equal(sent.length, 0);
             assert.equal(assemblies, 1, 'coverage and tokenizer errors never trigger a fallback');
             assert.deepEqual(f.executed, []);
-            if (scenario === 'missing floor') assert.ok(counted.every(text => !text.includes('长预设')));
-            else assert.match(f.controls.get('.als-status').textContent, /计数失败/);
+            if (scenario === 'missing floor') {
+                assert.ok(counted.every(text => !text.includes('长预设')));
+                if (summaryStrategy === 'single') assert.match(f.controls.get('.als-status').textContent, /自动分段/);
+            } else assert.match(f.controls.get('.als-status').textContent, /计数失败/);
+            return;
+        }
+        if (summaryStrategy === 'single') {
+            assert.notEqual(completed, true);
+            assert.equal(assemblies, 1, 'never switch to a source-only prompt on overflow');
+            assert.equal(sent.length, 0);
+            assertSingleOverflow(f, scenario === 'main' ? hostInput : apiMode === 'external' ? 2500 : 4000);
             return;
         }
         assert.equal(completed, true, f.controls.get('.als-status').textContent);
@@ -5704,7 +5819,7 @@ test('identical merged text from an older round cannot confirm a new save or aut
 });
 
 test('an edit during route resolution cannot put another source into segmented progress or a later save', async () => {
-    const f = await fixture({ apiMode: 'external', keepRecent: 2 });
+    const f = await fixture({ apiMode: 'external', keepRecent: 2, summaryStrategy: 'segmented' });
     prepareLongSummary(f);
     const original = f.context.chat[0].mes;
     let resolutions = 0;
@@ -5890,7 +6005,7 @@ for (const scenario of ['failed hide', 'failed undo restore', 'cancel']) {
 
 for (const scenario of ['normal', 'deferred', 'compact', 'compress', 'inherited', 'legacy', 'mismatched']) {
     test('segmented summaries include older newly visible originals before hiding — ' + scenario, async () => {
-        const f = await fixture({ autoEnabled: false, keepRecent: 8, batchInputTokens: 4000 });
+        const f = await fixture({ autoEnabled: false, keepRecent: 8, summaryStrategy: 'segmented', batchInputTokens: 4000 });
         f.prepareSummary();
         f.context.getTokenCountAsync = async text => text.length;
         f.context.chat[1].mes = 'PREVIOUS_VISIBLE' + 'A'.repeat(6000);
@@ -5947,7 +6062,8 @@ for (const scenario of ['normal', 'deferred', 'compact', 'compress', 'inherited'
 
 for (const segmented of [false, true]) {
     test('checkpoint update reads newly visible floors even without a suffix, segmented=' + segmented, async () => {
-        const f = await fixture({ autoEnabled: false, keepRecent: 8, batchInputTokens: segmented ? 4000 : 100000 });
+        const f = await fixture({ autoEnabled: false, keepRecent: 8, summaryStrategy: segmented ? 'segmented' : 'single',
+            batchInputTokens: segmented ? 4000 : 100000 });
         f.prepareSummary();
         f.context.getTokenCountAsync = async text => text.length;
         f.context.chat[3].mes = '补读旧剧情' + (segmented ? '资料'.repeat(4500) : '');

@@ -277,7 +277,9 @@ export function summaryPolicy({ settings, archive, journal, job, hasMemory, hasC
     const autoBlock = unavailable || (job ? '有未完成的任务，请继续或放弃进度。' : '')
         || review?.reason || (pendingHide ? '总结已保存，隐藏未完成。' : '')
         || connection || (routeFailed ? '外部线路未就绪，请手动重试。' : '')
-        || (archive?.coverageBlocked ? '未能核实输入，请手动重试。' : '');
+        || (archive?.coverageBlocked ? '未能核实输入，请手动重试。' : '')
+        || (archive?.summaryInputBlocked && settings.summaryStrategy === 'single' && settings.autoEnabled
+            ? '一次总结超出输入上限。请调整上下文后手动重试，或在「设置 → Token 额度」选择「自动分段」。' : '');
     const afterUndo = Number.isInteger(archive?.undoAtLength) && chatLength <= archive.undoAtLength;
     const canCheck = Boolean(settings?.autoEnabled && !autoBlock && !afterUndo);
     const paused = Boolean(autoBlock || afterUndo || archive?.summaryStillOverThreshold || archive?.autoTriggerArmed === false);

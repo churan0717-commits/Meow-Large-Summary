@@ -6,6 +6,10 @@ export function supportsSummaryStream(payload) {
         && !(payload.chat_completion_source === 'workers_ai' && payload.json_schema);
 }
 
+// The provider has already received this request. Never treat its rejection
+// as permission to issue a second request with a different prompt.
+export class SummaryContextError extends Error {}
+
 export function summaryResponseError(status, body = '') {
     const code = Number(status);
     if (code === 524 || /(?:524\s*:\s*A timeout|error code\s*524|"code"\s*:\s*524)/i.test(body)) {
@@ -13,6 +17,8 @@ export function summaryResponseError(status, body = '') {
     }
     if (code === 429) return new Error('接口请求过于频繁或额度不足（HTTP 429），请稍后重试或检查额度。');
     if ([401, 403].includes(code)) return new Error(`接口拒绝访问（HTTP ${code}），请检查连接权限与密钥。`);
+    const overflow = /context_length_exceeded|maximum context length|prompt is too long|input token count.*exceeds|context window exceeded|上下文长度超[过限]/i;
+    const contextError = () => new SummaryContextError('模型提示已超出上下文容量。请精简输入、调低输出上限或更换大上下文模型。');
     if (code === 400) {
         try {
             const data = JSON.parse(body);
@@ -20,10 +26,16 @@ export function summaryResponseError(status, body = '') {
             if (typeof detail === 'string' && detail.trim()) {
                 const safe = detail.trim().replace(/[<>]/g, char => char === '<' ? '＜' : '＞')
                     .replace(/Bearer\s+[^\s"']+|\bsk-[A-Za-z0-9_-]{8,}/gi, '[已隐藏密钥]').slice(0, 500);
+                if (overflow.test(body)) {
+                    const error = contextError();
+                    error.message += `（HTTP 400：${safe}）`;
+                    return error;
+                }
                 return new Error(`总结接口返回 HTTP 400：${safe}`);
             }
         } catch { /* Do not expose HTML proxy pages or an arbitrary response body. */ }
     }
+    if (overflow.test(status) || overflow.test(body)) return contextError();
     return new Error(code >= 400 ? `总结接口返回 HTTP ${code}，请检查服务状态。`
         : '总结接口返回错误或无法识别的响应，请检查酒馆后台日志。');
 }
@@ -35,7 +47,9 @@ const textParts = value => typeof value === 'string' ? value : Array.isArray(val
 // Parse only textual output. Reasoning changes the progress state, never the
 // saved text. Keep this independent of the host's current provider selection.
 function consumeEvent(state, data, event) {
-    if (data?.error || event === 'error' || data?.type === 'error') throw summaryResponseError(data?.error?.code);
+    if (data?.error || event === 'error' || data?.type === 'error') {
+        throw summaryResponseError(data?.error?.code, JSON.stringify(data));
+    }
     state.failure ||= completionFailure(data);
     const type = data?.type ?? event;
     const choice = data?.choices?.find(choice => choice.index === 0 || choice.index === undefined);

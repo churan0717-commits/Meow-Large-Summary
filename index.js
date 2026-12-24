@@ -15,7 +15,7 @@ import { verifyLegacyInjection } from './modules/injection-proof.js';
 import { tauriPromptPreview } from './modules/tauri-prompt-preview.js';
 import { completionFailure, promptContainsText, summaryOutputFailure } from './modules/generation-validation.js';
 import { buildSummaryMessages, buildSummaryTextPrompt, SUMMARY_TASK_INSTRUCTION } from './modules/summary-prompt.js';
-import { readSummaryStream, summaryResponseError, supportsSummaryStream } from './modules/summary-stream.js';
+import { readSummaryStream, summaryResponseError, supportsSummaryStream, SummaryContextError } from './modules/summary-stream.js';
 import { applyGeminiShield, collectGoogleStream, geminiShieldInputEnabled, isGeminiTarget, readWholeBody, unwrapShieldOutput } from './modules/gemini-shield.js';
 import { downloadText } from './modules/text-export.js';
 import { planSummaryBudget, describeSummaryBudget, normalizeRounds, positiveTokenLimit, summaryPayloadText } from './modules/summary-budget.js';
@@ -26,7 +26,7 @@ import { MODULE_NAME, ENTRY_MARKER, resetArchive, bindArchiveIdentity, planBranc
 import { entryMetadata, listOwnedEntries, isOwnedEntry, summaryComment, archiveRecords, hasWorldBookEdit, consolidateArchive } from './modules/summary-archive.js';
 import { backupMemory, backupMetadata, isStrippedSummary, buildEntryIndex, repairEntryMarkers, repairedEntryIds, adoptChatEntry, labelOrphanEntries } from './modules/summary-archive.js';
 
-const EXTENSION_VERSION = '1.10.1';
+const EXTENSION_VERSION = '1.11.0';
 const SUMMARY_INJECTION_ID = 'meow_large_summary_instruction';
 
 let settings;
@@ -109,7 +109,7 @@ const EXTERNAL_ROUTE_FIELDS = ['chat_completion_source', 'model', 'secret_id', '
     'reverse_proxy', 'proxy_password', 'vertexai_region', 'zai_endpoint', 'siliconflow_endpoint', 'minimax_endpoint',
     'custom_prompt_post_processing', 'max_tokens', 'temperature'];
 const capabilities = Object.freeze(Object.assign(['runManual.template', 'runManual.hideAfter', 'compress', 'inputCap', 'geminiShield', 'externalRoute'], { externalRoute: true }));
-const SETTING_FIELDS = ['enabled', 'autoEnabled', 'liteChecks', 'streamSummary', 'geminiShieldInput', 'geminiShieldOutput', 'threshold', 'keepRecent', 'hideAfter', 'worldBookName', 'depth', 'mode', 'promptStyle', 'instructionPosition', 'instructionDepth', 'instructionRole', 'apiMode', 'secondaryUrl', 'secondaryKey', 'secondaryModel', 'secondaryModels', 'batchBudgetMode', 'batchInputTokens', 'secondaryMaxTokens', 'compressTarget', 'compressRounds'];
+const SETTING_FIELDS = ['enabled', 'autoEnabled', 'liteChecks', 'streamSummary', 'geminiShieldInput', 'geminiShieldOutput', 'threshold', 'keepRecent', 'hideAfter', 'worldBookName', 'depth', 'mode', 'promptStyle', 'instructionPosition', 'instructionDepth', 'instructionRole', 'apiMode', 'secondaryUrl', 'secondaryKey', 'secondaryModel', 'secondaryModels', 'summaryStrategy', 'batchBudgetMode', 'batchInputTokens', 'secondaryMaxTokens', 'compressTarget', 'compressRounds'];
 const INSTRUCTION_POSITIONS = { tail: null, before: 2, after: 0, depth: 1 };
 
 function setStatus(message) {
@@ -1262,7 +1262,8 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false, reso
         if (!Number.isFinite(tokens) || tokens < 0) throw new Error('无法计算最终总结输入长度，请检查 tokenizer。');
         if (tokens > limit) {
             if (!sourceOnly) assertNativeSummarySource(task);
-            request.error = new SummaryInputOverflow(`最终总结输入超过 ${limit.toLocaleString()} token 的预算，尚未发送本次请求。请调整单批上限或精简模板。`);
+            request.error = inputBudget.single ? SummaryInputOverflow.single(tokens, limit)
+                : new SummaryInputOverflow(`最终总结输入超过 ${limit.toLocaleString()} token 的预算，尚未发送本次请求。请调整单批上限或精简模板。`);
             throw request.error;
         }
     };
@@ -1289,7 +1290,8 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false, reso
             const missing = request.coverage.missing;
             if (!request.coverage.observed || missing === null || missing.length) {
                 const detail = missing?.length ? `第 ${missing.slice(0, 5).join('、')} 层${missing.length > 5 ? '等' : ''}未在组装结果中确认` : '缺少宿主的原文覆盖信息';
-                request.error = new Error(`总结输入不完整：${detail}。尚未调用模型。请检查上下文长度及预设中的聊天历史是否启用，再手动重试。已有总结和楼层可见状态保持原样。`);
+                const tip = inputBudget?.single && missing?.length ? '如上下文不足，可在「设置 → Token 额度」选择「自动分段」。' : '';
+                request.error = new Error(`总结输入不完整：${detail}。尚未调用模型。请检查上下文长度及预设中的聊天历史是否启用，再手动重试。${tip}已有总结和楼层可见状态保持原样。`);
                 if (activeRun === task && task) task.coverageBlocked = true;
                 throw request.error;
             }
@@ -1374,6 +1376,13 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false, reso
             if (matches) await verifyBudget(JSON.parse(init.body));
             if (matches && !sourceOnly) assertNativeSummarySource(task);
             response = await originalFetch.call(globalThis, input, requestSignals ? { ...init, signal: requestSignals.signal } : init);
+            if (matches && inputBudget?.single && !response.ok) {
+                const error = summaryResponseError(response.status, await response.clone().text());
+                if (error instanceof SummaryContextError) {
+                    request.error = error;
+                    throw error;
+                }
+            }
             if (matches && response.ok) {
                 watchdog.touch();
                 try {
@@ -1434,7 +1443,7 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false, reso
         const text = stripReasoning(request.rawText ?? '', reasoningTemplate);
         if (text) rememberIncompleteDraft(archiveInfo.archive.archiveId, text, summaryWasCancelled()
             ? '任务已取消；以下为取消前收到的正文。' : request.failure ?? request.error?.message ?? error?.message ?? '生成中断。');
-        throw error;
+        throw request.error ?? error;
     } finally {
         watchdog.dispose();
         for (const event of coverageEvents) context.eventSource.removeListener?.(event, capturePrompt);
@@ -1514,6 +1523,7 @@ function getSettings() {
         if (!settings[key] || typeof settings[key] !== 'object' || Array.isArray(settings[key])) settings[key] = {};
     }
     settings.batchInputTokens = normalizeBatchBudget(settings.batchInputTokens);
+    if (!['single', 'segmented'].includes(settings.summaryStrategy)) settings.summaryStrategy = DEFAULT_SETTINGS.summaryStrategy;
     if (!['auto', 'manual'].includes(settings.batchBudgetMode)) settings.batchBudgetMode = DEFAULT_SETTINGS.batchBudgetMode;
     settings.secondaryMaxTokens = positiveTokenLimit(settings.secondaryMaxTokens, DEFAULT_SETTINGS.secondaryMaxTokens);
     settings.compressRounds = normalizeRounds(settings.compressRounds, DEFAULT_SETTINGS.compressRounds);
@@ -2238,6 +2248,7 @@ function reconcileDeletedMemory(archive, entry) {
     if (!entry?.content?.trim()) {
         delete archive.undoAtLength;
         delete archive.coverageBlocked;
+        delete archive.summaryInputBlocked;
         delete archive.sourceChangeAcknowledgement;
         if (archive.branch) archive.branch.needsRebuild = false;
     }
@@ -2778,16 +2789,28 @@ async function generateResumableSummary(context, { archiveId, sourceChat, source
             : [{ label: `第 ${index} 层 · ${message.name ?? (message.is_user ? '用户' : '角色')}`, text: String(message.mes ?? '') }]);
     const hostBudget = await inputTokenBudget(context);
     check();
-    const plan = planSummaryBudget(settings, hostBudget, resolvedRoute?.maxInputTokens);
+    const plan = planSummaryBudget(settings, hostBudget, resolvedRoute?.maxInputTokens, job.generation?.strategy ?? 'segmented');
+    // A resumed task cannot use live chat assembly after more messages arrived.
+    // Pin the original range, including prior memory for a merged summary.
+    const appended = context.chat.length !== sourceChat.length;
+    let sourceOnly = operation !== 'summary';
+    if (plan.single && appended && !sourceOnly) {
+        const originals = sources.map(source => `【${source.label}】\n${source.text}`).join('\n\n');
+        const memory = mode === 'merged' && background ? `【已有总结】\n${background}\n\n` : '';
+        prompt = sourceTaskPrompt('整理本次全部资料', template, memory + originals);
+        sourceOnly = true;
+    }
     const budget = job.version === 1 ? summaryInputBudget(hostBudget, legacyJob && capMode === 'context')
-        : plan.batch - shieldInputReserve(context, resolvedRoute);
-    const nativeBudget = operation === 'summary' && job.version !== 1 ? plan.native : budget;
+        : plan.single ? plan.batch : plan.batch - shieldInputReserve(context, resolvedRoute);
+    const nativeBudget = !sourceOnly && job.version !== 1 ? plan.native : budget;
     const count = async text => {
         if (text.length * 3 <= Math.min(nativeBudget, budget)) return text.length * 3;
-        if (typeof context.getTokenCountAsync !== 'function') return text.length * 3;
-        return await context.getTokenCountAsync(text, 0);
+        if (typeof context.getTokenCountAsync === 'function') return await context.getTokenCountAsync(text, 0);
+        if (!plan.single) return text.length * 3;
+        if (context.mainApi === 'openai') return await countPromptTokens(context, [{ role: 'user', content: text }], { asyncOnly: true });
+        return summaryByteBound(text);
     };
-    const inputBudget = { batch: plan.batch, native: plan.native, check };
+    const inputBudget = { single: plan.single, batch: plan.batch, native: plan.native, check };
     const request = (text, sourceOnly = true) => requestMainApiSummary(context, text, { sourceOnly, resolvedRoute, inputBudget });
     const mergeTask = mode === 'incremental'
         ? '将以下本轮新增笔记按模板的整轮字数整理为一份新增记忆，合并跨段重复的事实，只保留最后的接续状态'
@@ -2795,15 +2818,18 @@ async function generateResumableSummary(context, { archiveId, sourceChat, source
     const promptFor = (source, merging = false) => sourceTaskPrompt(operation === 'compress'
         ? compressTask(compressTarget, merging ? '整合各段压缩结果' : '')
         : merging ? mergeTask : '整理本段全部资料，后续还会处理其他段；不要推测本段之外的事件', template, source);
+    // For full assembly, check visible originals here and the actual assembled
+    // request (presets, world info and tool wrappers included) before fetch.
+    const nativePrompt = sourceOnly && job.version !== 1 ? prompt : plan.single
+        ? [prompt, ...sourceSnapshot.filter(item => item && !item.is_system).map(item => item.mes)].join('\n\n') : null;
     let summary = await generateSummaryJob({ job, sources, background: MERGE_ONLY.has(operation) ? '' : background,
         merge: mode === 'merged', combineNewSegments, promptFor, count, budget, nativeBudget, check, save: saveSummaryJob,
-        nativePrompt: operation !== 'summary' && job.version !== 1 ? prompt : null,
+        nativePrompt,
         progress: part => { activeRun.part = part; activeRun.stream = null; syncTaskState(); },
         generate: request,
         // Appended messages after a stop belong to the next task. The resumed
         // task uses its original source range, rather than the live full prompt.
-        nativeGenerate: job.segmented || context.chat.length !== sourceChat.length ? null
-            : () => request(prompt, operation !== 'summary'),
+        nativeGenerate: !plan.single && (job.segmented || appended) ? null : () => request(prompt, sourceOnly),
     });
     if (operation === 'compress') {
         let measurement = await countSummaryTokens(context, summary);
@@ -2867,7 +2893,8 @@ function confirmMemoryUpdate(chat, checkpoint, hasMemory, keepRecent, hideAfter)
     const earlier = extra?.size ? `将补读第 ${extraRange} 层中无法确认已读的 ${extra.size} 条可见原文。` : '';
     const range = count ? `将发送第 ${start}–${chat.length - 1} 层共 ${count} 条原文给模型，其中 ${hidden} 条已隐藏（可能含手动隐藏的消息）。` : '';
     const save = hasMemory ? '成功后替换当前总结，旧版保留在记录里。' : '总结只保存在当前聊天的记录里。';
-    return window.confirm(`${source}？\n${earlier}${range}长聊天可能分多次调用。\n${save}${visibility}`);
+    const calls = settings.summaryStrategy === 'single' ? '只请求一次，超限时停止。' : '长聊天可能分多次调用。';
+    return window.confirm(`${source}？\n${earlier}${range}${calls}\n${save}${visibility}`);
 }
 
 function memoryUpdatePrompt(template, chat, checkpoint) {
@@ -3207,6 +3234,7 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
         delete currentArchive.sourceChanged;
         delete currentArchive.sourceChangeAcknowledgement;
         delete currentArchive.coverageBlocked;
+        delete currentArchive.summaryInputBlocked;
         delete currentArchive.undoAtLength;
         if (operation === 'rebuild' && currentArchive.branch) currentArchive.branch.needsRebuild = false;
         currentArchive.worldBookName = settings.worldBookName;
@@ -3276,16 +3304,19 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
         return true;
     } catch (error) {
         updateTaskStage(summaryWasCancelled() ? 'cancelled' : 'failed');
-        if (activeRun?.coverageBlocked && !summaryWasCancelled()) {
+        const job = activeRun?.job;
+        const overflow = job?.generation?.strategy === 'single'
+            && (error instanceof SummaryInputOverflow || error instanceof SummaryContextError);
+        if ((activeRun?.coverageBlocked || (overflow && !manual)) && !summaryWasCancelled()) {
             const live = getContext();
             if (live?.chatId === activeRun.chatId && live?.characterId === activeRun.characterId
                 && live.chatMetadata?.[MODULE_NAME]?.archiveId === activeRun.archiveId) {
-                live.chatMetadata[MODULE_NAME].coverageBlocked = true;
+                if (activeRun.coverageBlocked) live.chatMetadata[MODULE_NAME].coverageBlocked = true;
+                else live.chatMetadata[MODULE_NAME].summaryInputBlocked = true;
                 live.saveMetadataDebounced?.();
             }
         }
-        const job = activeRun?.job;
-        if (activeRun?.coverageBlocked && !summaryCommitted && !activeRun.saveAttempted
+        if ((activeRun?.coverageBlocked || overflow) && !summaryCommitted && !activeRun.saveAttempted
             && job && !job.steps.length && !job.result && summaryJob(job.archiveId)?.id === job.id) {
             clearSummaryJob(job.archiveId);
         }
@@ -3300,6 +3331,12 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
                 : activeRun?.job ? '本次总结已停止，进度已保留；可点击“继续总结”，或放弃进度。'
                 : incompleteResults.has(activeRun?.archiveId) ? '本次总结已取消；已收到的正文可在当前聊天查看和复制。' : '本次总结已取消。');
             notify('info', summaryCommitted ? '大总结保存成功；本次自动隐藏已取消。' : '本次大总结已取消，旧楼层未隐藏。', '喵喵大总结');
+        } else if (overflow) {
+            const retry = error instanceof SummaryContextError ? '也可在「设置 → Token 额度」选择「自动分段」。' : '';
+            const paused = manual ? '' : '本聊天已暂停自动总结，请调整后手动重试。';
+            const message = error.message + retry + paused;
+            notify('warning', message, '喵喵大总结', { timeOut: 12000, closeButton: true });
+            setStatus(message);
         } else {
             console.error('[喵喵大总结] 总结失败：', error);
             const failure = `${summaryCommitted ? (entryMetadata(currentSummaryEntry)?.lastOperation?.phase === 'saved' ? '总结已保存，隐藏未完成' : '大总结已保存，但后续处理失败') : '大总结失败'}：${error?.message ?? error}`;
@@ -4278,6 +4315,10 @@ function onChatContentChanged(messageIndex) {
 function syncBudgetPreview() {
     if (!ui || !settingsDraft?.batchInputTokens) return;
     const plan = planSummaryBudget(settingsDraft, currentInputBudget, externalRouteDisplay?.maxInputTokens);
+    setUiText('.als-budget-note', plan.single ? '一次总结' : '自动分段');
+    setUiHidden('.als-budget-controls', plan.single && !plan.fallback);
+    setUiHidden('.als-reserve-field', plan.single);
+    setUiText('.als-input-cap-label', plan.single ? '输入上限（token）' : '单批上限（token）');
     setUiText('.als-effective-budget', describeSummaryBudget(settingsDraft, plan));
 }
 
@@ -4445,6 +4486,8 @@ function syncActionState() {
         input.disabled = output.disabled = !settings.enabled || Boolean(sendLockDepth) || !supported;
         setUiText('.als-gemini-state', settings.geminiShieldInput === null ? '随模型默认 · Gemini 4 默认开启' : '已保存手动选择');
     }
+    const pendingStrategy = job && !isSaveOnlyJob(job) && (job.generation?.strategy ?? 'segmented') !== settings.summaryStrategy
+        ? job.generation?.strategy === 'single' ? '继续时仍按一次总结处理。' : '继续时仍按自动分段处理，可能请求多次。' : '';
     const actionContext = !settings.enabled ? '启用插件后可整理；记录页仍可查看历史。'
         : lost ? `${lostCause(archive)}，这个聊天的总结丢失了，旧楼层仍隐藏着。选择前暂停发送。${canRestoreBackup
             ? '聊天存档里有总结备份，可以原样恢复，不调用模型。' : '这份总结没有备份（1.8.0 之前保存的），可以恢复隐藏的原文，之后的总结会重新整理。'}`
@@ -4453,7 +4496,7 @@ function syncActionState() {
         : primary?.id === 'finish-visibility' ? '你已手动调整过楼层。可以保留现在的显隐，结束上次未完成的操作。'
         : journal?.combinedRestorePending && !journal.messagesRestored ? '总结已撤销，原文尚未全部恢复。继续恢复不会再次撤销或重新生成。'
         : job && !job.invalid && policy.manualBlock ? policy.manualBlock
-        : job && !job.invalid ? (job.operation === 'compress' ? '本次只处理已保存的总结。' : `本轮范围截至第 ${job.sourceEnd} 层。停止后新增的消息留到下一轮。`)
+        : job && !job.invalid ? (job.operation === 'compress' ? '本次只处理已保存的总结。' : `本轮范围截至第 ${job.sourceEnd} 层。停止后新增的消息留到下一轮。`) + pendingStrategy
         : review ? review.reason + (policy.manualBlock || '')
         : archive?.coverageBlocked ? '上次未能核实总结用到的聊天原文。检查聊天历史、上下文长度和会改写请求的扩展后，可手动重试。' + (entry ? '点「查看完整记忆」可核对手改正文。' : '')
         : policy.pendingHide ? '总结已保存。可以只重试隐藏，也可以让原文保持可见。两种操作都不调用模型。'
@@ -4488,7 +4531,7 @@ function populateSettingsDraft() {
         instructionRole: '.als-instruction-role',
         apiMode: '.als-api-mode', secondaryUrl: '.als-secondary-url',
         secondaryKey: '.als-secondary-key', secondaryModel: '.als-secondary-model',
-        batchBudgetMode: '.als-batch-budget-mode', batchInputTokens: '.als-input-cap-tokens',
+        summaryStrategy: '.als-summary-strategy', batchBudgetMode: '.als-batch-budget-mode', batchInputTokens: '.als-input-cap-tokens',
         secondaryMaxTokens: '.als-secondary-max-tokens', compressTarget: '.als-compress-target', compressRounds: '.als-compress-rounds',
     };
     for (const [key, selector] of Object.entries(controls)) {
@@ -4504,7 +4547,8 @@ function populateSettingsDraft() {
 
 async function saveSettingsDraft() {
     if (sendLockDepth) return;
-    const limits = ['.als-input-cap-tokens', '.als-compress-target'];
+    const limits = ['.als-compress-target'];
+    if (!ui.querySelector('.als-budget-controls')?.hidden) limits.push('.als-input-cap-tokens');
     if (settingsDraft.apiMode === 'secondary') limits.push('.als-secondary-max-tokens');
     for (const selector of limits) {
         const field = ui.querySelector(selector);
@@ -4842,6 +4886,7 @@ async function renderSettings() {
     bindInput('.als-instruction-position', 'instructionPosition', String);
     bindInput('.als-instruction-depth', 'instructionDepth', value => Math.min(10000, Math.max(0, Math.floor(Number(value) || 0))));
     bindInput('.als-instruction-role', 'instructionRole', Number);
+    bindInput('.als-summary-strategy', 'summaryStrategy', value => value === 'segmented' ? 'segmented' : 'single');
     bindInput('.als-batch-budget-mode', 'batchBudgetMode', value => value === 'manual' ? 'manual' : 'auto');
     bindInput('.als-input-cap-tokens', 'batchInputTokens', normalizeBatchBudget);
     bindInput('.als-secondary-max-tokens', 'secondaryMaxTokens', value => positiveTokenLimit(value, DEFAULT_SETTINGS.secondaryMaxTokens));

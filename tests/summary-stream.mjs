@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readSummaryStream, summaryResponseError, supportsSummaryStream } from '../modules/summary-stream.js';
+import { readSummaryStream, summaryResponseError, supportsSummaryStream, SummaryContextError } from '../modules/summary-stream.js';
 import { taskLabel } from '../modules/task-state.js';
 
 const event = (data, name = '') => `${name ? `event: ${name}\n` : ''}data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`;
@@ -48,6 +48,19 @@ test('stream-compatible service returning JSON is accepted without a retry', asy
 test('HTTP-200 proxy HTML and JSON errors produce concise transport errors', async () => {
     await assert.rejects(readSummaryStream(response('<title>relay | 524: A timeout occurred</title>'), { allowJson: true }), /HTTP 524/);
     await assert.rejects(readSummaryStream(response('{"error":{"code":429}}'), { allowJson: true }), /HTTP 429/);
+});
+
+test('provider context limits are reported for HTTP, JSON and SSE without claiming the request was never sent', async () => {
+    const check = error => {
+        assert.ok(error instanceof SummaryContextError);
+        assert.match(error.message, /上下文/);
+        assert.doesNotMatch(error.message, /未发送|尚未调用/);
+        return true;
+    };
+    check(summaryResponseError(400, JSON.stringify({ error: { message: 'maximum context length exceeded' } })));
+    check(summaryResponseError(422, JSON.stringify({ error: { code: 'context_length_exceeded' } })));
+    await assert.rejects(readSummaryStream(response(event({ error: { message: 'prompt is too long' } }))), check);
+    await assert.rejects(readSummaryStream(response('{"error":{"code":"context_length_exceeded"}}'), { allowJson: true }), check);
 });
 
 test('Anthropic block and message events exclude thinking and require message_stop', async () => {

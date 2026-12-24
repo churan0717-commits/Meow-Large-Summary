@@ -144,17 +144,18 @@ export function settingsMarkup(version) {
               <small class="als-keep-help als-help">保留数量决定总结保存后的隐藏边界。</small>
               <p class="als-help als-budget-warning" role="status" hidden></p>
             </section>
-            <details class="als-disclosure als-budget-settings"><summary>Token 额度<span class="als-disclosure-note">分段与压缩</span></summary><div class="als-disclosure-body">
-              <div class="als-grid">
-                <label class="als-field">酒馆输入预算<select class="text_pole als-batch-budget-mode"><option value="auto">自动 · 预留 30%</option><option value="manual">手动 · 不预留</option></select></label>
-                <label class="als-field">单批上限（token）<input class="text_pole als-input-cap-tokens" type="number" min="1" max="9007199254740991" step="1" required aria-describedby="als-effective-budget"></label>
+            <details class="als-disclosure als-budget-settings"><summary>Token 额度<span class="als-disclosure-note als-budget-note">一次总结</span></summary><div class="als-disclosure-body">
+              <label class="als-field">长内容处理<select class="text_pole als-summary-strategy" aria-describedby="als-effective-budget"><option value="single">一次总结（默认）</option><option value="segmented">自动分段</option></select></label>
+              <div class="als-grid als-budget-controls">
+                <label class="als-field als-reserve-field" hidden>酒馆输入预算<select class="text_pole als-batch-budget-mode"><option value="auto">自动 · 预留 30%</option><option value="manual">手动 · 不预留</option></select></label>
+                <label class="als-field"><span class="als-input-cap-label">输入上限（token）</span><input class="text_pole als-input-cap-tokens" type="number" min="1" max="9007199254740991" step="1" required aria-describedby="als-effective-budget"></label>
               </div>
               <p class="als-help als-effective-budget" id="als-effective-budget" role="status"></p>
               <div class="als-grid">
                 <label class="als-field">压缩目标（token）<input class="text_pole als-compress-target" type="number" min="500" max="9007199254740991" step="1" required></label>
                 <label class="als-field">最多压缩轮数<select class="text_pole als-compress-rounds">${roundOptions}</select></label>
               </div>
-              <p class="als-help">压缩前可以临时调整目标和轮数。选 1 轮就不会因超标再次压缩。</p>
+              <p class="als-help">压缩轮数只影响「压缩已有总结」。选 1 轮就不会因超出目标再次压缩。</p>
             </div></details>
             <section class="als-form-section"><h4>API 与模型</h4><label class="als-field">总结使用的 API<select class="text_pole als-api-mode"><option value="main">主 API · 跟随当前酒馆连接</option><option value="secondary">副 API · OpenAI 兼容接口</option><option class="als-external-option" value="external" disabled>外部线路（未就绪）</option></select></label>
               <p class="als-help als-external-status" role="status">外部线路未就绪：需要蓝图预设的副 API 中心</p>
@@ -237,7 +238,7 @@ export function settingsMarkup(version) {
               <p class="als-help" id="als-compress-description">只压缩当前聊天已保存的总结，楼层的显示和隐藏保持原样。保存后可以撤销。</p>
               <label class="als-field">本次目标长度（token）<input class="text_pole als-compress-once-target" type="number" min="500" max="9007199254740991" step="1" required autofocus aria-describedby="als-compress-help"></label>
               <label class="als-field">本次最多压缩轮数<select class="text_pole als-compress-once-rounds">${roundOptions}</select></label>
-              <p class="als-help" id="als-compress-help">最少 500 token。达标或没有继续变短时停止，保留最短一版。长总结分段时，一轮可能调用多次模型。</p>
+              <p class="als-help" id="als-compress-help">最少 500 token。达标或没有继续变短时停止，保留最短一版。选择「自动分段」时，一轮可能调用多次模型。</p>
               <p class="als-help als-compress-reason" role="status" hidden></p>
               <div class="als-actions"><button type="button" class="menu_button als-compress-cancel">取消</button><button type="submit" class="menu_button als-primary als-compress-confirm">开始压缩</button></div>
             </form>

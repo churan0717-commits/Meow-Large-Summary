@@ -2,7 +2,11 @@ import { textDigest } from './summary-model.js';
 
 // Only this pre-send error is safe to recover by changing the prompt. A
 // provider error, interruption or failed coverage check must never retry.
-export class SummaryInputOverflow extends Error {}
+export class SummaryInputOverflow extends Error {
+    static single(tokens, limit) {
+        return new SummaryInputOverflow(`一次总结预计需要 ${tokens.toLocaleString()} token，超过可用输入上限 ${limit.toLocaleString()} token，本次请求未发送。请精简输入、核对上下文容量，或在「设置 → Token 额度」选择「自动分段」。`);
+    }
+}
 
 const JOB_STORAGE_PREFIX = 'meow-large-summary-job-v1:';
 
@@ -84,6 +88,9 @@ export function prepareSummaryJob(job, context, settings, { id, archiveId, input
     modeOverride, prompt, promptOverride, combineNewSegments, compressTarget, compressRounds, resolvedRoute, fromOriginals }) {
     const secondary = settings.apiMode === 'secondary';
     const generation = {
+        // Persist the choice inside the signed generation data. Existing v2
+        // tasks have no strategy and keep their original batching behavior.
+        strategy: settings.summaryStrategy,
         template: jobDigest([operation, mode, settings.promptStyle, prompt, combineNewSegments, fromOriginals,
             settings.instructionPosition, settings.instructionDepth, settings.instructionRole]),
         connection: jobDigest([settings.apiMode, summaryConnectionSignature(context),
@@ -263,15 +270,16 @@ export async function generateSummaryJob({ job, sources, background = '', merge,
     budget, nativeBudget = budget, nativePrompt = null, generate, nativeGenerate, save, check = () => {}, progress = () => {} }) {
     if (job.result) return job.result;
     const counts = new Map();
-    const fitsPrompt = async (prompt, limit) => {
+    const countPrompt = async prompt => {
         check();
-        const key = textDigest(prompt);
+        const key = job.generation?.strategy === 'single' ? job.signature : textDigest(prompt);
         const tokens = counts.has(key) ? counts.get(key) : await count(prompt);
         counts.set(key, tokens);
         check();
-        if (!Number.isFinite(tokens) || tokens < 0) throw new Error('无法计算分段输入长度，请检查 tokenizer。');
-        return tokens <= limit;
+        if (!Number.isFinite(tokens) || tokens < 0) throw new Error('无法计算总结输入长度，请检查 tokenizer。');
+        return tokens;
     };
+    const fitsPrompt = async (prompt, limit) => await countPrompt(prompt) <= limit;
     const fits = (text, merging = false) => fitsPrompt(promptFor(text, merging), budget);
     const complete = async (prompt, label, native = false) => {
         check();
@@ -286,6 +294,15 @@ export async function generateSummaryJob({ job, sources, background = '', merge,
         save(job);
         return text;
     };
+    // Keep single requests outside both fallback paths, including a rejection
+    // of the host's final assembled prompt just before fetch.
+    if (job.generation?.strategy === 'single') {
+        const tokens = await countPrompt(nativePrompt);
+        if (tokens > nativeBudget) throw SummaryInputOverflow.single(tokens, nativeBudget);
+        job.result = await complete(job.signature, '生成总结', true);
+        save(job);
+        return job.result;
+    }
     // Avoid tokenizer calls on small ordinary summaries. UTF-8 byte length is
     // bounded by three bytes per UTF-16 code unit (including surrogate pairs).
     let useNative = false;

@@ -82,10 +82,12 @@ chat-completions backend (other fields are ignored):
   `minimax_endpoint`, `custom_prompt_post_processing`, `max_tokens`, `temperature`.
 - Optional `label` is display text for the resolved connection, never sent to the backend.
   Supply a label that contains no credentials.
-- Optional `max_input_tokens` (1.10.0) declares a positive integer input limit
-  for planning batches. The extension uses the smaller of this value and the
-  user's batch cap. The full Tavern prompt also respects the host input budget.
-  Without a declared limit, dedicated source batches use the user's cap.
+- Optional `max_input_tokens` (1.10.0) declares a positive integer input limit.
+  Since 1.11.0 new summaries default to one request and stop on overflow.
+  In this mode the declared limit takes precedence over the user's batch cap.
+  Opt-in automatic batching uses the smaller of the two limits.
+  The full Tavern prompt also respects the host input budget.
+  Without a declared limit, both modes use the user's cap.
   This field is never forwarded to the backend. Use `max_tokens` for the output limit.
 
 The resolver runs when a summary is generated, and its result is pinned for

@@ -21,7 +21,7 @@ export function resetArchive(archive, archiveId, branchPoint) {
     const parentArchiveId = archive.archiveId;
     const parentChatId = archive.chatId;
     for (const key of ['branch', 'pendingContinuation', 'pendingSummarySave', 'memoryBackup', 'memoryLost', 'bookMovedFrom',
-        'sourceChanged', 'sourceChangeAcknowledgement', 'coverageBlocked', 'undoAtLength', 'lastSummaryTokens',
+        'sourceChanged', 'sourceChangeAcknowledgement', 'coverageBlocked', 'summaryInputBlocked', 'undoAtLength', 'lastSummaryTokens',
         'lastPromptTokens', 'liteEstimate']) delete archive[key];
     if (Number.isInteger(branchPoint)) {
         archive.branch = { parentArchiveId, parentChatId, point: branchPoint, pending: true, needsRebuild: false };

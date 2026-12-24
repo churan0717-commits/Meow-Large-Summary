@@ -251,6 +251,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
     promptStyle: 'chronicle',
     // Input and output are separate. Existing installations retain their
     // numeric batch cap and the secondary connection's old output default.
+    summaryStrategy: 'single',
     batchBudgetMode: 'auto',
     batchInputTokens: 100000,
     secondaryMaxTokens: 65536,

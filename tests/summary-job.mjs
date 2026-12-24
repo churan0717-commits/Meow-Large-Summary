@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createSummaryJobStore, generateSummaryJob, isSaveOnlyJob, prepareSummaryJob, splitSummarySources,
+import { createSummaryJobStore, generateSummaryJob, isSaveOnlyJob, prepareSummaryJob, splitSummarySources, SummaryInputOverflow,
     summaryConnectionSignature, verifySummaryInputs } from '../modules/summary-job.js';
 import { createIdleWatchdog } from '../modules/network.js';
 
@@ -82,6 +82,34 @@ test('save-only retry requires a fully generated result and a finished compressi
     job.compression = { tokens: 390, estimated: true };
     assert.equal(isSaveOnlyJob(job), true);
     assert.equal(isSaveOnlyJob({ ...job, version: 1 }), false);
+});
+
+test('v2 tasks from before the strategy setting keep their batching after an upgrade', async () => {
+    const context = { mainApi: 'openai' };
+    const settings = { apiMode: 'main', batchInputTokens: 120, promptStyle: 'memory' };
+    const params = { id: 'old-task', archiveId: 'a', sourceEnd: 12, inputs: verifySummaryInputs(null, [], 'book', 'rev'),
+        operation: 'summary', mode: 'incremental', modeOverride: null, prompt: 'old template' };
+    const job = prepareSummaryJob(null, context, settings, params);
+    job.hideAfter = true;
+    const store = createSummaryJobStore(() => ({ getItem: () => JSON.stringify(job) }));
+    const old = store.read('a');
+    assert.ok(!Object.hasOwn(old.generation, 'strategy'));
+    const resumed = prepareSummaryJob(old, context, { ...settings, summaryStrategy: 'single' }, params);
+    await generateSummaryJob(options(resumed));
+    assert.ok(resumed.steps.length > 1);
+});
+
+test('a single summary allows the exact limit and never retries a rejected final prompt as source batches', async () => {
+    const job = { ...newJob(), version: 2, generation: { strategy: 'single' } };
+    let calls = 0;
+    const request = { ...options(job), nativePrompt: 'a'.repeat(120), generate: () => assert.fail('unexpected source request'),
+        nativeGenerate: async () => { calls++; throw SummaryInputOverflow.single(121, 120); } };
+    await assert.rejects(generateSummaryJob(request), SummaryInputOverflow);
+    assert.equal(calls, 1);
+    assert.equal(job.segmented, undefined);
+    assert.equal(job.steps.length, 0);
+    await assert.rejects(generateSummaryJob({ ...request, nativePrompt: 'a'.repeat(121) }), SummaryInputOverflow);
+    assert.equal(calls, 1);
 });
 
 test('oversized Unicode floors split without losing text, floor gaps or surrogate pairs', async () => {

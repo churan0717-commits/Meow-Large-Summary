@@ -26,7 +26,7 @@ import { MODULE_NAME, ENTRY_MARKER, resetArchive, bindArchiveIdentity, planBranc
 import { entryMetadata, listOwnedEntries, isOwnedEntry, summaryComment, archiveRecords, hasWorldBookEdit, consolidateArchive } from './modules/summary-archive.js';
 import { backupMemory, backupMetadata, isStrippedSummary, buildEntryIndex, repairEntryMarkers, repairedEntryIds, adoptChatEntry, labelOrphanEntries } from './modules/summary-archive.js';
 
-const EXTENSION_VERSION = '1.11.0';
+const EXTENSION_VERSION = '1.11.1';
 const SUMMARY_INJECTION_ID = 'meow_large_summary_instruction';
 
 let settings;
@@ -1278,13 +1278,11 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false, reso
             request.error = new Error('外部线路的最终请求与酒馆组装的内容不同，已停止本次总结。请检查会改写模型请求的扩展后重试。');
             throw request.error;
         }
-        if (observing && secondary && request.expectedBody && !matches && typeof init?.body === 'string'
-            && generationUrl
-            && init.body.includes(JSON.stringify(request.prompt).slice(1, -1))) {
-            if (task && request.coverage) task.coverageBlocked = true;
-            request.error = new Error('副 API 的最终请求与酒馆组装的内容不同，已停止本次总结。请检查会改写模型请求的扩展后重试。');
-            throw request.error;
-        }
+        // 桃桃版补丁：副 API 套用主 API 逻辑——不做一致性强校验拦截。
+        // 请求体被其他脚本改写时不报错，下方仍用 buildSecondaryRequest 以副 API
+        // config 强制覆盖 model/custom_url/headers，目的地不会回落主通道。
+        const secondaryTarget = observing && secondary && generationUrl && typeof init?.body === 'string'
+            && (matches || init.body.includes(JSON.stringify(request.prompt).slice(1, -1)));
         let response;
         if (matches && request.coverage) {
             const missing = request.coverage.missing;
@@ -1297,7 +1295,7 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false, reso
             }
             request.coverage.verified = true;
         }
-        if (matches && (alternate || /\/api\/backends\/chat-completions\/generate(?:[?#]|$)/.test(url))) {
+        if ((matches || secondaryTarget) && (alternate || /\/api\/backends\/chat-completions\/generate(?:[?#]|$)/.test(url))) {
             const requestSignals = combineRequestSignals([init.signal, task?.controller?.signal, requestController.signal]);
             try {
                 assertSummaryActive();
